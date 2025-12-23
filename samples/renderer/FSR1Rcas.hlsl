@@ -89,10 +89,12 @@ float3 FsrRcasF(int2 pos, uint2 dims, float sharpness)
     float3 mx = max(max(max(a, c), max(g, i)), mxCross);
     
     // Compute the sharpening amount based on local contrast
-    // This is the "Robust" part of RCAS.
-    // It reduces sharpening in high-contrast areas to avoid ringing.
+    // FSR1 RCAS Logic: Limit sharpening based on available headroom (distance to min/max)
+    // This prevents the sharpened pixel from exceeding the local neighborhood bounds.
     float3 range = mx - mn;
-    float3 amp = saturate(1.0 - range);
+    // Avoid division by zero if range is tiny
+    // Use step() for vector-compatible conditional logic and max() for safe division
+    float3 amp = step(1.0e-6, range) * saturate(min(mx - e, e - mn) / max(range, 1.0e-6));
     
     // The sharpening weight - negative means sharpening
     // We compute: output = e + w * (e - avg_neighbors)

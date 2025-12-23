@@ -179,18 +179,17 @@ float3 FsrEasuF(float2 pp, uint2 inputDims, float2 inputSize, float2 outputSize)
     // Compute weights with edge-adaptive stretching
     float totalWeight = 0.0;
     float3 result = float3(0.0, 0.0, 0.0);
-    float3 minC = samples[0];
-    float3 maxC = samples[0];
+    
+    // FSR1 Clamping: Use the nearest 4 samples (bilinear neighborhood) to prevent ringing
+    // Since frac is in [0, 1], the nearest 4 samples are sF(3), sG(4), sJ(7), sK(8)
+    float3 minC = min(min(samples[3], samples[4]), min(samples[7], samples[8]));
+    float3 maxC = max(max(samples[3], samples[4]), max(samples[7], samples[8]));
     
     [unroll]
     for (int idx = 0; idx < 12; idx++)
     {
         // Apply directional stretch along the edge
         float2 stretched = offsets[idx];
-        
-        // Accumulate neighborhood bounds for clamping
-        minC = min(minC, samples[idx]);
-        maxC = max(maxC, samples[idx]);
         
         // Stretch perpendicular to edge direction
         float2 perp = float2(-dir.y, dir.x);
