@@ -1523,7 +1523,8 @@ bool NtcMaterialLoader::LoadMaterialsForScene(donut::engine::Scene& scene, std::
         // then use FSR1 EASU to upscale to full resolution. This can help recover some high-frequency details.
         if (loadedSuccessfully)
         {
-            if (m_enableFSR1Upscale && m_fsr1UpscalePass)
+            // Only use FSR1 path if FSR1 is enabled AND there's at least one texture type selected
+            if (m_enableFSR1Upscale && m_fsr1UpscalePass && m_fsr1TextureTypeMask != FSR1_TEXTURE_NONE)
             {
                 loadedSuccessfully = TranscodeMaterialWithFSR1(m_ntcContext, dataStream,
                     textureSetMetadata, *ntcMaterial, m_commandList, enableBlockCompression);
@@ -1562,21 +1563,29 @@ bool NtcMaterialLoader::LoadMaterialsForScene(donut::engine::Scene& scene, std::
     return true;
 }
 
-// Helper function to determine if a texture should use FSR1 upscaling
-// Currently only applies to: BaseColor, Occlusion (AO)
-static bool ShouldUseFSR1ForTexture(const char* textureName)
+// Helper function to determine if a texture should use FSR1 upscaling based on texture type and mask
+// Returns the corresponding FSR1TextureTypeMask bit for the given texture name
+static uint32_t GetFSR1MaskForTexture(const char* textureName)
 {
     if (!textureName)
-        return false;
+        return FSR1_TEXTURE_NONE;
     
-    // Apply FSR1 to albedo/color textures and AO
-    if (strcmp(textureName, "BaseColor") == 0 ||
-        strcmp(textureName, "Occlusion") == 0)
-    {
-        return true;
-    }
+    if (strcmp(textureName, "BaseColor") == 0)
+        return FSR1_TEXTURE_BASE_COLOR;
+    if (strcmp(textureName, "Normal") == 0)
+        return FSR1_TEXTURE_NORMAL;
+    if (strcmp(textureName, "MetallicRoughness") == 0 || strcmp(textureName, "SpecularColor") == 0)
+        return FSR1_TEXTURE_METALROUGH;
+    if (strcmp(textureName, "Occlusion") == 0)
+        return FSR1_TEXTURE_OCCLUSION;
+    if (strcmp(textureName, "Emissive") == 0)
+        return FSR1_TEXTURE_EMISSIVE;
+    if (strcmp(textureName, "Transmission") == 0)
+        return FSR1_TEXTURE_TRANSMISSION;
+    if (strcmp(textureName, "Opacity") == 0)
+        return FSR1_TEXTURE_OPACITY;
     
-    return false;
+    return FSR1_TEXTURE_NONE;
 }
 
 // TranscodeMaterialWithFSR1 - Decompress to half resolution and upscale with FSR1
@@ -1638,16 +1647,18 @@ bool NtcMaterialLoader::TranscodeMaterialWithFSR1(ntc::IContext* context, ntc::I
         TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
         std::string const materialTextureName = material.name + ":" + std::string(transcodeTask.name);
         
-        // Determine if this texture should use FSR1
-        useFSR1[textureIndex] = ShouldUseFSR1ForTexture(transcodeTask.name);
+        // Determine if this texture should use FSR1 based on the configured texture type mask
+        uint32_t textureMaskBit = GetFSR1MaskForTexture(transcodeTask.name);
+        useFSR1[textureIndex] = (m_fsr1TextureTypeMask & textureMaskBit) != 0;
         
         if (useFSR1[textureIndex])
         {
-            log::debug("Texture '%s' will use FSR1 upscaling", transcodeTask.name);
+            log::debug("Texture '%s' will use FSR1 upscaling (mask bit: 0x%X)", transcodeTask.name, textureMaskBit);
         }
         else
         {
-            log::debug("Texture '%s' will use standard decompression", transcodeTask.name);
+            log::debug("Texture '%s' will use standard decompression (mask bit: 0x%X not in 0x%X)", 
+                transcodeTask.name, textureMaskBit, m_fsr1TextureTypeMask);
         }
 
         // Create the half-resolution intermediate texture only for FSR1 textures

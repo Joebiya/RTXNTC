@@ -289,6 +289,13 @@ private:
     bool m_enableStochasticFeedback = true;
     float m_feedbackThreshold = 0.005f;
 
+    // FSR1 texture upscaling configuration
+    // Bitmask controlling which texture types use FSR1 upscaling (decompress to mip 1, then upscale)
+    // vs. direct decompression to full resolution
+    uint32_t m_fsr1TextureTypeMask = FSR1_TEXTURE_COLOR_AND_AO;
+    uint32_t m_fsr1TextureTypeMaskApplied = FSR1_TEXTURE_COLOR_AND_AO;  // The mask that was actually applied during load
+    bool m_fsr1ConfigChanged = false;  // True if FSR1 config changed and reload is needed
+
     size_t m_ntcTextureMemorySize = 0;
     size_t m_transcodedTextureMemorySize = 0;
     size_t m_referenceTextureMemorySize = 0;
@@ -416,12 +423,19 @@ public:
         {
             fs::path const materialDir = g_options.materialDir ? fs::path(g_options.materialDir) : fs::path();
 
+            // Set the FSR1 texture type mask before loading materials
+            m_materialLoader->SetFSR1TextureTypeMask(m_fsr1TextureTypeMask);
+
             if (!m_materialLoader->LoadMaterialsForScene(*m_scene, materialDir,
                 g_options.inferenceOnLoad, g_options.blockCompression, g_options.inferenceOnSample,
                 g_options.inferenceOnFeedback, m_feedbackManager))
             {
                 return false;
             }
+
+            // Track the applied mask to detect changes
+            m_fsr1TextureTypeMaskApplied = m_fsr1TextureTypeMask;
+            m_fsr1ConfigChanged = false;
 
             m_weightTypes = FormatWeightTypesText(m_materialLoader->GetWeightTypeHistogram());
         }
@@ -572,6 +586,106 @@ public:
         m_largerFont = CreateFontFromMemoryCompressed(pFontData, fontSize, 22.f);
 
         return true;
+    }
+
+    // Reload the scene with the current FSR1 configuration
+    // This is needed because FSR1 upscaling is applied at material load time
+    void ReloadSceneForFSR1()
+    {
+        log::info("Reloading scene to apply FSR1 texture configuration changes...");
+        
+        // Wait for GPU to finish all pending work
+        GetDevice()->waitForIdle();
+        
+        // Clear caches that hold references to old resources
+        m_bindingCache->Clear();
+        m_ntcForwardShadingPass->ResetBindingCache();
+        
+        // Reset feedback-related mappings
+        m_loadedTexturesByFeedback.clear();
+        m_materialsByFeedback.clear();
+        while (!m_requestedTiles.empty()) m_requestedTiles.pop();
+        
+        // Reset the scene
+        m_scene.reset();
+        
+        // Recreate texture cache
+        auto nativeFS = std::make_shared<vfs::NativeFileSystem>();
+        if (g_options.referenceMaterials)
+            m_textureCache = std::make_shared<engine::TextureCache>(GetDevice(), nativeFS, nullptr);
+        else
+            m_textureCache = std::make_shared<DummyTextureCache>(GetDevice(), nativeFS, nullptr);
+        
+        // Reload the scene
+        if (!LoadScene(nativeFS, g_options.scenePath))
+        {
+            log::error("Failed to reload scene!");
+            return;
+        }
+        
+        AddDirectionalLight();
+        
+        // Rebuild feedback mappings if enabled
+        if (g_options.inferenceOnFeedback)
+        {
+            for (std::shared_ptr<engine::Material> const& material : m_scene->GetSceneGraph()->GetMaterials())
+            {
+                NtcMaterial const& ntcMaterial = static_cast<NtcMaterial const&>(*material);
+                
+                auto add_texture = [this](std::shared_ptr<donut::engine::LoadedTexture> loadedTexture, nvrhi::RefCountPtr<nvfeedback::FeedbackTexture> feedbackTexture)
+                    {
+                        m_loadedTexturesByFeedback[feedbackTexture.Get()] = loadedTexture.get();
+                    };
+
+                add_texture(ntcMaterial.baseOrDiffuseTexture, ntcMaterial.baseOrDiffuseTextureFeedback);
+                add_texture(ntcMaterial.metalRoughOrSpecularTexture, ntcMaterial.metalRoughOrSpecularTextureFeedback);
+                add_texture(ntcMaterial.normalTexture, ntcMaterial.normalTextureFeedback);
+                add_texture(ntcMaterial.emissiveTexture, ntcMaterial.emissiveTextureFeedback);
+                add_texture(ntcMaterial.occlusionTexture, ntcMaterial.occlusionTextureFeedback);
+                add_texture(ntcMaterial.transmissionTexture, ntcMaterial.transmissionTextureFeedback);
+                add_texture(ntcMaterial.opacityTexture, ntcMaterial.opacityTextureFeedback);
+
+                auto add_material = [this](NtcMaterial* material, nvrhi::RefCountPtr<nvfeedback::FeedbackTexture> feedbackTexture)
+                    {
+                        m_materialsByFeedback[feedbackTexture.Get()] = material;
+                    };
+
+                NtcMaterial* materialPtr = static_cast<NtcMaterial*>(material.get());
+                add_material(materialPtr, ntcMaterial.baseOrDiffuseTextureFeedback);
+                add_material(materialPtr, ntcMaterial.metalRoughOrSpecularTextureFeedback);
+                add_material(materialPtr, ntcMaterial.normalTextureFeedback);
+                add_material(materialPtr, ntcMaterial.emissiveTextureFeedback);
+                add_material(materialPtr, ntcMaterial.occlusionTextureFeedback);
+                add_material(materialPtr, ntcMaterial.transmissionTextureFeedback);
+                add_material(materialPtr, ntcMaterial.opacityTextureFeedback);
+            }
+            // Trigger camera cut
+            m_feedbackCameraCutFrames = g_feedbackCameraCutFramesInit;
+        }
+        
+        // Recalculate texture memory metrics
+        m_referenceTextureMemorySize = 0;
+        m_ntcTextureMemorySize = 0;
+        m_transcodedTextureMemorySize = 0;
+        if (g_options.referenceMaterials)
+        {
+            for (auto it = m_textureCache->begin(); it != m_textureCache->end(); ++it)
+            {
+                if (it->second->texture)
+                    m_referenceTextureMemorySize += GetDevice()->getTextureMemoryRequirements(it->second->texture).size;
+            }
+        }
+        else
+        {
+            for (std::shared_ptr<engine::Material> const& material : m_scene->GetSceneGraph()->GetMaterials())
+            {
+                NtcMaterial const& ntcMaterial = static_cast<NtcMaterial const&>(*material);
+                m_ntcTextureMemorySize += ntcMaterial.ntcMemorySize;
+                m_transcodedTextureMemorySize += ntcMaterial.transcodedMemorySize;
+            }
+        }
+        
+        log::info("Scene reloaded successfully with FSR1 mask: 0x%02X", m_fsr1TextureTypeMaskApplied);
     }
     
     void CreateRenderTargets(int width, int height)
@@ -1241,6 +1355,66 @@ public:
 
                 ImGui::PopItemWidth();
                 ImGui::EndDisabled();
+            }
+
+            // FSR1 Texture Upscaling Configuration
+            // This controls which texture types are decompressed to half resolution and upscaled via FSR1
+            if (g_options.enableFSR1Upscale && m_ntcMode == NtcMode::InferenceOnLoad)
+            {
+                ImGui::Separator();
+                ImGui::TextUnformatted("FSR1 Texture Upscaling:");
+                ImGui::TextDisabled("(Decompress to mip1, upscale to full res)");
+                
+                bool baseColor = (m_fsr1TextureTypeMask & FSR1_TEXTURE_BASE_COLOR) != 0;
+                bool normal = (m_fsr1TextureTypeMask & FSR1_TEXTURE_NORMAL) != 0;
+                bool metalRough = (m_fsr1TextureTypeMask & FSR1_TEXTURE_METALROUGH) != 0;
+                bool occlusion = (m_fsr1TextureTypeMask & FSR1_TEXTURE_OCCLUSION) != 0;
+                bool emissive = (m_fsr1TextureTypeMask & FSR1_TEXTURE_EMISSIVE) != 0;
+                bool transmission = (m_fsr1TextureTypeMask & FSR1_TEXTURE_TRANSMISSION) != 0;
+                bool opacity = (m_fsr1TextureTypeMask & FSR1_TEXTURE_OPACITY) != 0;
+                
+                bool maskChanged = false;
+                maskChanged |= ImGui::Checkbox("Base Color (Albedo)", &baseColor);
+                maskChanged |= ImGui::Checkbox("Normal Map", &normal);
+                maskChanged |= ImGui::Checkbox("Metallic/Roughness", &metalRough);
+                maskChanged |= ImGui::Checkbox("Occlusion (AO)", &occlusion);
+                maskChanged |= ImGui::Checkbox("Emissive", &emissive);
+                maskChanged |= ImGui::Checkbox("Transmission", &transmission);
+                maskChanged |= ImGui::Checkbox("Opacity/Alpha", &opacity);
+                
+                if (maskChanged)
+                {
+                    m_fsr1TextureTypeMask = 
+                        (baseColor ? FSR1_TEXTURE_BASE_COLOR : 0) |
+                        (normal ? FSR1_TEXTURE_NORMAL : 0) |
+                        (metalRough ? FSR1_TEXTURE_METALROUGH : 0) |
+                        (occlusion ? FSR1_TEXTURE_OCCLUSION : 0) |
+                        (emissive ? FSR1_TEXTURE_EMISSIVE : 0) |
+                        (transmission ? FSR1_TEXTURE_TRANSMISSION : 0) |
+                        (opacity ? FSR1_TEXTURE_OPACITY : 0);
+                    
+                    // Update the material loader's mask setting
+                    m_materialLoader->SetFSR1TextureTypeMask(m_fsr1TextureTypeMask);
+                    
+                    // Track that config has changed
+                    m_fsr1ConfigChanged = (m_fsr1TextureTypeMask != m_fsr1TextureTypeMaskApplied);
+                }
+                
+                // Show reload button if config has changed
+                if (m_fsr1ConfigChanged)
+                {
+                    ImGui::TextColored(ImVec4(1.0f, 0.7f, 0.0f, 1.0f), 
+                        "Config changed (applied: 0x%02X)", m_fsr1TextureTypeMaskApplied);
+                    if (ImGui::Button("Apply & Reload Scene"))
+                    {
+                        ReloadSceneForFSR1();
+                    }
+                }
+                else
+                {
+                    // Show current mask value
+                    ImGui::TextDisabled("Current: 0x%02X (applied)", m_fsr1TextureTypeMask);
+                }
             }
 
             ImGui::Separator();

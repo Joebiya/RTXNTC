@@ -26,6 +26,25 @@ class GraphicsDecompressionPass;
 class GraphicsBlockCompressionPass;
 class FSR1UpscalePass;
 
+// Bitmask enum for selecting which texture types should use FSR1 upscaling
+// (decompress to mip level 1 resolution, then upscale via FSR1 EASU)
+enum FSR1TextureTypeMask : uint32_t
+{
+    FSR1_TEXTURE_NONE           = 0,
+    FSR1_TEXTURE_BASE_COLOR     = (1 << 0),  // Albedo / Base Color texture
+    FSR1_TEXTURE_NORMAL         = (1 << 1),  // Normal map
+    FSR1_TEXTURE_METALROUGH     = (1 << 2),  // Metallic-Roughness / Specular-Glossiness
+    FSR1_TEXTURE_OCCLUSION      = (1 << 3),  // Ambient Occlusion
+    FSR1_TEXTURE_EMISSIVE       = (1 << 4),  // Emissive texture
+    FSR1_TEXTURE_TRANSMISSION   = (1 << 5),  // Transmission texture
+    FSR1_TEXTURE_OPACITY        = (1 << 6),  // Opacity / Alpha Mask texture
+
+    // Convenience combinations
+    FSR1_TEXTURE_ALL            = 0x7F,      // All texture types
+    FSR1_TEXTURE_COLOR_ONLY     = FSR1_TEXTURE_BASE_COLOR,  // Only base color
+    FSR1_TEXTURE_COLOR_AND_AO   = FSR1_TEXTURE_BASE_COLOR | FSR1_TEXTURE_OCCLUSION,  // Base color + AO (default)
+};
+
 #define MAX_TILES_PER_FRAME 32
 #define TRANSCODE_BATCH_SIZE 8
 
@@ -69,6 +88,11 @@ public:
     void SetFSR1UpscaleEnabled(bool enabled) { m_enableFSR1Upscale = enabled; }
     bool IsFSR1UpscaleEnabled() const { return m_enableFSR1Upscale; }
 
+    // Get/Set which texture types should use FSR1 upscaling
+    // This is a bitmask of FSR1TextureTypeMask values
+    void SetFSR1TextureTypeMask(uint32_t mask) { m_fsr1TextureTypeMask = mask; }
+    uint32_t GetFSR1TextureTypeMask() const { return m_fsr1TextureTypeMask; }
+
     bool IsCooperativeVectorSupported() const { return m_coopVec; }
 
     bool LoadMaterialsForScene(donut::engine::Scene& scene, std::filesystem::path const& materialDir, 
@@ -97,6 +121,7 @@ private:
     std::shared_ptr<GraphicsBlockCompressionPass> m_graphicsBlockCompressionPass;
     std::shared_ptr<FSR1UpscalePass> m_fsr1UpscalePass;
     bool m_enableFSR1Upscale = false;
+    uint32_t m_fsr1TextureTypeMask = FSR1_TEXTURE_COLOR_AND_AO;  // Default: only base color and AO use FSR1
 
     nvrhi::BufferHandle m_weightUploadBuffer;
 
