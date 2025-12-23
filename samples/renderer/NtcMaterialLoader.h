@@ -24,6 +24,7 @@ struct TextureTranscodeTask;
 struct NtcMaterial;
 class GraphicsDecompressionPass;
 class GraphicsBlockCompressionPass;
+class FSR1UpscalePass;
 
 #define MAX_TILES_PER_FRAME 32
 #define TRANSCODE_BATCH_SIZE 8
@@ -61,7 +62,12 @@ public:
         : m_device(device)
     { }
     
-    bool Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture);
+    bool Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture,
+              bool enableFSR1Upscale = false);
+    
+    // Enable/disable FSR1 upscaling for texture decompression
+    void SetFSR1UpscaleEnabled(bool enabled) { m_enableFSR1Upscale = enabled; }
+    bool IsFSR1UpscaleEnabled() const { return m_enableFSR1Upscale; }
 
     bool IsCooperativeVectorSupported() const { return m_coopVec; }
 
@@ -89,6 +95,8 @@ private:
 
     std::shared_ptr<GraphicsDecompressionPass> m_graphicsDecompressionPass;
     std::shared_ptr<GraphicsBlockCompressionPass> m_graphicsBlockCompressionPass;
+    std::shared_ptr<FSR1UpscalePass> m_fsr1UpscalePass;
+    bool m_enableFSR1Upscale = false;
 
     nvrhi::BufferHandle m_weightUploadBuffer;
 
@@ -100,6 +108,12 @@ private:
     std::vector<nvrhi::TextureHandle> m_texTranscodeTiles;
 
     bool TranscodeMaterial(ntc::IContext* context, ntc::IStream* ntcFile,
+        ntc::ITextureSetMetadata* textureSetMetadata, NtcMaterial& material, nvrhi::ICommandList* commandList,
+        bool enableBlockCompression);
+    
+    // New version with FSR1 upscaling support:
+    // Decompress to half resolution, then upscale to full resolution using FSR1
+    bool TranscodeMaterialWithFSR1(ntc::IContext* context, ntc::IStream* ntcFile,
         ntc::ITextureSetMetadata* textureSetMetadata, NtcMaterial& material, nvrhi::ICommandList* commandList,
         bool enableBlockCompression);
 

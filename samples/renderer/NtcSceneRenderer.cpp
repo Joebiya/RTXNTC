@@ -69,6 +69,7 @@ struct
     bool enableCoopVec = true;
     bool enableGpuDeflate = false;
     bool enableDLSS = true;
+    bool enableFSR1Upscale = false;  // Enable FSR1 upscaling for NTC texture decompression
     int adapterIndex = -1;
 } g_options;
 
@@ -91,6 +92,7 @@ bool ProcessCommandLine(int argc, const char** argv)
         OPT_BOOLEAN(0, "coopVec", &g_options.enableCoopVec, "Enable CoopVec extensions (default on, use --no-coopVec)"),
         OPT_BOOLEAN(0, "gpuGDeflate", &g_options.enableGpuDeflate, "Enable GPU-based GDeflate decompression"),
         OPT_BOOLEAN(0, "dlss", &g_options.enableDLSS, "Enable DLSS (default on, use --no-dlss)"),
+        OPT_BOOLEAN(0, "fsr1Upscale", &g_options.enableFSR1Upscale, "Enable FSR1 upscaling for NTC texture decompression (decompress to half-res then upscale)"),
         OPT_INTEGER(0, "adapter", &g_options.adapterIndex, "Index of the graphics adapter to use (use ntc-cli.exe --dx12|vk --listAdapters to find out)"),
         OPT_STRING(0, "materialDir", &g_options.materialDir, "Subdirectory near the scene file where NTC materials are located"),
         OPT_END()
@@ -528,7 +530,7 @@ public:
     bool Init()
     {
         if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
-            m_commonPasses->m_BlackTexture))
+            m_commonPasses->m_BlackTexture, g_options.enableFSR1Upscale))
             return false;
 
         if (!ImGui_Renderer::Init(m_shaderFactory))

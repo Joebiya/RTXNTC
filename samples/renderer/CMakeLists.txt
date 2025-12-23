@@ -31,6 +31,8 @@ target_sources(ntc-renderer PRIVATE
     NtcForwardShadingPass.cpp
     NtcForwardShadingPass.h
     NtcForwardShadingPassConstants.h
+    FSR1UpscalePass.cpp
+    FSR1UpscalePass.h
     Profiler.cpp
     Profiler.h
     RenderTargets.h
@@ -68,6 +70,7 @@ set_target_properties(ntc-renderer PROPERTIES
 
 target_link_libraries(ntc-renderer PRIVATE libntc argparse donut_render donut_app donut_engine)
 target_link_libraries(ntc-renderer PRIVATE ntc-utils)
+target_link_libraries(ntc-renderer PRIVATE ShaderMakeBlob)
 
 include(${CMAKE_SOURCE_DIR}/external/donut/compileshaders.cmake)
 
@@ -77,6 +80,8 @@ set(shader_sources
     NtcForwardShadingPass_CoopVec.slang
     NtcForwardShadingPass.hlsl
     ForwardShadingPassFeedback.hlsl
+    FSR1Easu.hlsl
+    FSR1Rcas.hlsl
 )
 
 set(shader_output_dir "${CMAKE_CURRENT_BINARY_DIR}/compiled_shaders")
@@ -85,6 +90,11 @@ set(shader_outputs
     NtcForwardShadingPass
     LegacyForwardShadingPass
     ForwardShadingPassFeedback)
+
+# FSR1 shader outputs - SINGLE_CHANNEL=0 (RGBA) and SINGLE_CHANNEL=1 (R)
+set(shader_outputs_fsr1
+    FSR1Easu
+    FSR1Rcas)
 
 set(shader_outputs_coopvec_dxil
     NtcForwardShadingPass_CoopVec.dxil.h)
@@ -99,6 +109,7 @@ target_include_directories(ntc-renderer PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/../
 target_include_directories(ntc-renderer PRIVATE "${libstf_include_directory}")
 target_include_directories(ntc-renderer PRIVATE "${CMAKE_SOURCE_DIR}/libraries/RTXTS-TTM/include")
 target_include_directories(ntc-renderer PRIVATE "${implot_dir}")
+target_include_directories(ntc-renderer PRIVATE "${CMAKE_SOURCE_DIR}/external/donut/thirdparty/stb")
 
 add_custom_target(ntc-renderer-shaders
     DEPENDS ShaderMake
@@ -123,6 +134,20 @@ donut_compile_shaders_all_platforms(
     INCLUDES ${libntc_include_directory} ${libstf_include_directory}
     SHADERMAKE_OPTIONS "--hlsl2021 ${debug_option}"
     SHADERMAKE_OPTIONS_DXIL "--shaderModel 6_5"
+    SHADERMAKE_OPTIONS_SPIRV "--vulkanVersion 1.2"
+)
+
+# Compile FSR1 shaders
+donut_compile_shaders_all_platforms(
+    TARGET ntc-renderer-shaders
+    PROJECT_NAME "NTC Renderer FSR1"
+    CONFIG ${CMAKE_CURRENT_SOURCE_DIR}/FSR1Shaders.cfg
+    SOURCES ${shader_sources}
+    BYPRODUCTS_NO_EXT ${shader_outputs_fsr1}
+    OUTPUT_FORMAT HEADER
+    OUTPUT_BASE ${shader_output_dir}
+    SHADERMAKE_OPTIONS "--hlsl2021 ${debug_option}"
+    SHADERMAKE_OPTIONS_DXIL "--shaderModel 6_0"
     SHADERMAKE_OPTIONS_SPIRV "--vulkanVersion 1.2"
 )
 

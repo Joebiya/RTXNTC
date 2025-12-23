@@ -13,6 +13,7 @@
 #include "NtcMaterialLoader.h"
 #include "NtcMaterial.h"
 #include "NtcChannelMapping.h"
+#include "FSR1UpscalePass.h"
 #include <ntc-utils/BufferLoading.h>
 #include <ntc-utils/GraphicsDecompressionPass.h>
 #include <ntc-utils/GraphicsBlockCompressionPass.h>
@@ -26,6 +27,9 @@
 #include <sstream>
 #include <fstream>
 
+// For debug texture saving (implementation is in donut's stb_impl.c)
+#include <stb_image_write.h>
+
 using namespace donut;
 namespace fs = std::filesystem;
 
@@ -36,7 +40,88 @@ static const uint32_t g_maxTileStagingTextures = 6;
 // Set to nonzero for testing purposes.
 static const int g_firstLatentMipInTexture = 0;
 
-bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture)
+// Debug helper function to save texture to file
+static void SaveDebugTexture(nvrhi::IDevice* device, nvrhi::ITexture* texture,
+    const std::string& outputPath, const std::string& textureName, int numChannels)
+{
+    // Create output directory if it doesn't exist
+    fs::create_directories(outputPath);
+    
+    nvrhi::TextureDesc desc = texture->getDesc();
+    uint32_t width = desc.width;
+    uint32_t height = desc.height;
+    
+    // Create staging texture for readback
+    nvrhi::TextureDesc stagingDesc = nvrhi::TextureDesc()
+        .setDimension(nvrhi::TextureDimension::Texture2D)
+        .setWidth(width)
+        .setHeight(height)
+        .setMipLevels(1)
+        .setFormat(desc.format);
+    
+    nvrhi::StagingTextureHandle stagingTexture = device->createStagingTexture(stagingDesc, nvrhi::CpuAccessMode::Read);
+    if (!stagingTexture)
+    {
+        log::warning("Failed to create staging texture for debug save: %s", textureName.c_str());
+        return;
+    }
+    
+    // Create command list to copy texture to staging
+    nvrhi::CommandListHandle commandList = device->createCommandList();
+    commandList->open();
+    
+    // Transition texture to copy source state
+    commandList->setTextureState(texture, nvrhi::TextureSubresourceSet().setBaseMipLevel(0).setNumMipLevels(1),
+        nvrhi::ResourceStates::CopySource);
+    commandList->commitBarriers();
+    
+    // Copy texture to staging
+    commandList->copyTexture(stagingTexture, nvrhi::TextureSlice(), texture, nvrhi::TextureSlice());
+    
+    commandList->close();
+    device->executeCommandList(commandList);
+    
+    // Wait for copy to complete and map staging texture
+    size_t rowPitch = 0;
+    uint8_t const* pData = static_cast<uint8_t const*>(
+        device->mapStagingTexture(stagingTexture, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &rowPitch));
+    
+    if (!pData)
+    {
+        log::warning("Failed to map staging texture for debug save: %s", textureName.c_str());
+        return;
+    }
+    
+    // Determine number of channels in the texture format
+    int channels = (numChannels == 1) ? 1 : 4;
+    
+    // Copy data to contiguous buffer (staging may have different row pitch)
+    std::vector<uint8_t> imageData(width * height * channels);
+    size_t srcBytesPerPixel = channels;
+    
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        memcpy(imageData.data() + y * width * channels, pData + y * rowPitch, width * srcBytesPerPixel);
+    }
+    
+    device->unmapStagingTexture(stagingTexture);
+    
+    // Save to PNG file
+    std::string filename = outputPath + "/" + textureName + ".png";
+    int result = stbi_write_png(filename.c_str(), width, height, channels, imageData.data(), width * channels);
+    
+    if (result)
+    {
+        log::info("Saved debug texture: %s (%dx%d, %d channels)", filename.c_str(), width, height, channels);
+    }
+    else
+    {
+        log::warning("Failed to save debug texture: %s", filename.c_str());
+    }
+}
+
+bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture,
+                              bool enableFSR1Upscale)
 {
     ntc::ContextParameters contextParams;
     contextParams.cudaDevice = ntc::DisableCudaDevice;
@@ -81,6 +166,23 @@ bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool deb
         /* maxConstantBufferVersions = */ 128);
     if (!m_graphicsBlockCompressionPass->Init())
         return false;
+
+    // Initialize FSR1 upscale pass if enabled
+    m_enableFSR1Upscale = enableFSR1Upscale;
+    if (enableFSR1Upscale)
+    {
+        m_fsr1UpscalePass = std::make_shared<FSR1UpscalePass>(m_device);
+        if (!m_fsr1UpscalePass->Init())
+        {
+            log::warning("Failed to initialize FSR1 upscale pass, disabling FSR1 upscaling");
+            m_fsr1UpscalePass = nullptr;
+            m_enableFSR1Upscale = false;
+        }
+        else
+        {
+            log::info("FSR1 texture upscaling enabled for NTC decompression");
+        }
+    }
 
     m_commandList = m_device->createCommandList(nvrhi::CommandListParameters().setEnableImmediateExecution(false));
 
@@ -1416,10 +1518,21 @@ bool NtcMaterialLoader::LoadMaterialsForScene(donut::engine::Scene& scene, std::
         // When Inference on Load is disabled, we still go through the materials and extract alpha mask channels,
         // encoding them into BC4 when allowed. They are used for the depth pre-pass (or any-hit shaders
         // in a path tracing renderer).
+        // 
+        // When FSR1 upscaling is enabled, we decompress to half resolution first (Mip Level 1 equivalent),
+        // then use FSR1 EASU to upscale to full resolution. This can help recover some high-frequency details.
         if (loadedSuccessfully)
         {
-            loadedSuccessfully = TranscodeMaterial(m_ntcContext, dataStream,
-                textureSetMetadata, *ntcMaterial, m_commandList, enableBlockCompression);
+            if (m_enableFSR1Upscale && m_fsr1UpscalePass)
+            {
+                loadedSuccessfully = TranscodeMaterialWithFSR1(m_ntcContext, dataStream,
+                    textureSetMetadata, *ntcMaterial, m_commandList, enableBlockCompression);
+            }
+            else
+            {
+                loadedSuccessfully = TranscodeMaterial(m_ntcContext, dataStream,
+                    textureSetMetadata, *ntcMaterial, m_commandList, enableBlockCompression);
+            }
         }
 
         if (enableInferenceOnFeedback && loadedSuccessfully)
@@ -1446,5 +1559,563 @@ bool NtcMaterialLoader::LoadMaterialsForScene(donut::engine::Scene& scene, std::
     log::info("%d materials loaded in %lli ms - that's %.2f Mpix from %.2f MB", materialCount, durationMs,
         double(totalPixels) * 1e-6, double(totalFileSize) * 0x1p-20);
 
+    return true;
+}
+
+// Helper function to determine if a texture should use FSR1 upscaling
+// Currently only applies to: BaseColor, Occlusion (AO)
+static bool ShouldUseFSR1ForTexture(const char* textureName)
+{
+    if (!textureName)
+        return false;
+    
+    // Apply FSR1 to albedo/color textures and AO
+    if (strcmp(textureName, "BaseColor") == 0 ||
+        strcmp(textureName, "Occlusion") == 0)
+    {
+        return true;
+    }
+    
+    return false;
+}
+
+// TranscodeMaterialWithFSR1 - Decompress to half resolution and upscale with FSR1
+// 
+// This function implements a novel approach for NTC decompression:
+// 1. Create half-resolution intermediate textures
+// 2. Use NTC to decompress the texture at half resolution (equivalent to mip level 1)
+// 3. Use FSR1 EASU (Edge-Adaptive Spatial Upsampling) to upscale to full resolution
+// 4. Optionally apply BCn compression
+//
+// This approach can help recover high-frequency details that are typically lost
+// during traditional NTC decompression, as FSR1's edge-aware upsampling produces
+// sharper results than simple bilinear interpolation.
+bool NtcMaterialLoader::TranscodeMaterialWithFSR1(ntc::IContext* context, ntc::IStream* ntcFile,
+    ntc::ITextureSetMetadata* textureSetMetadata,
+    NtcMaterial& material, nvrhi::ICommandList* commandList, bool enableBlockCompression)
+{
+    if (material.transcodeMapping.empty())
+        return true;
+
+    if (!m_fsr1UpscalePass)
+    {
+        log::warning("FSR1 upscale pass not initialized, falling back to standard transcoding");
+        return TranscodeMaterial(context, ntcFile, textureSetMetadata, material, commandList, enableBlockCompression);
+    }
+
+    int const textureCount = int(material.transcodeMapping.size());
+    ntc::TextureSetDesc const& textureSetDesc = textureSetMetadata->GetDesc();
+
+    // Calculate half resolution dimensions (minimum 1)
+    int const halfWidth = std::max(textureSetDesc.width / 2, 1);
+    int const halfHeight = std::max(textureSetDesc.height / 2, 1);
+
+    // If the texture is too small (original size <= 4x4), use standard transcoding
+    if (textureSetDesc.width <= 4 || textureSetDesc.height <= 4)
+    {
+        log::debug("Texture too small for FSR1 upscaling, using standard transcoding");
+        return TranscodeMaterial(context, ntcFile, textureSetMetadata, material, commandList, enableBlockCompression);
+    }
+
+    log::debug("TranscodeMaterialWithFSR1: %s - %dx%d -> %dx%d -> %dx%d",
+        material.name.c_str(),
+        textureSetDesc.width, textureSetDesc.height,  // Original
+        halfWidth, halfHeight,                          // Half resolution (NTC output)
+        textureSetDesc.width, textureSetDesc.height);   // Final (FSR1 output)
+
+    // Phase 1 - Create textures (half-res color for FSR1 textures, full-res color, block, BCn)
+    // Only create half-resolution intermediate textures for textures that will use FSR1
+
+    std::vector<nvrhi::TextureHandle> halfResTextures;
+    halfResTextures.resize(textureCount);
+    
+    // Track which textures will use FSR1
+    std::vector<bool> useFSR1;
+    useFSR1.resize(textureCount);
+
+    for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+    {
+        TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+        std::string const materialTextureName = material.name + ":" + std::string(transcodeTask.name);
+        
+        // Determine if this texture should use FSR1
+        useFSR1[textureIndex] = ShouldUseFSR1ForTexture(transcodeTask.name);
+        
+        if (useFSR1[textureIndex])
+        {
+            log::debug("Texture '%s' will use FSR1 upscaling", transcodeTask.name);
+        }
+        else
+        {
+            log::debug("Texture '%s' will use standard decompression", transcodeTask.name);
+        }
+
+        // Create the half-resolution intermediate texture only for FSR1 textures
+        if (useFSR1[textureIndex])
+        {
+            nvrhi::TextureDesc halfResTextureDesc = nvrhi::TextureDesc()
+                .setDimension(nvrhi::TextureDimension::Texture2D)
+                .setWidth(halfWidth)
+                .setHeight(halfHeight)
+                .setMipLevels(1)  // Only mip 0 for the half-res intermediate
+                .setFormat((transcodeTask.numChannels == 1)
+                    ? nvrhi::Format::R8_UNORM
+                    : nvrhi::Format::RGBA8_UNORM)
+                .setDebugName(materialTextureName + "_HalfRes")
+                .setIsUAV(true)
+                .setIsTypeless(true)
+                .setInitialState(nvrhi::ResourceStates::UnorderedAccess)
+                .setKeepInitialState(true);
+
+            halfResTextures[textureIndex] = m_device->createTexture(halfResTextureDesc);
+            if (!halfResTextures[textureIndex])
+            {
+                log::error("Failed to create half-resolution texture for %s", materialTextureName.c_str());
+                return false;
+            }
+        }
+
+        // Create the full-resolution color texture (FSR1 output target)
+        nvrhi::TextureDesc colorTextureDesc = nvrhi::TextureDesc()
+            .setDimension(nvrhi::TextureDimension::Texture2D)
+            .setWidth(textureSetDesc.width)
+            .setHeight(textureSetDesc.height)
+            .setMipLevels(textureSetDesc.mips)
+            .setFormat((transcodeTask.numChannels == 1)
+                ? nvrhi::Format::R8_UNORM
+                : transcodeTask.sRGB
+                    ? nvrhi::Format::SRGBA8_UNORM
+                    : nvrhi::Format::RGBA8_UNORM)
+            .setDebugName(materialTextureName)
+            .setIsUAV(true)
+            .setIsTypeless(true)
+            .setInitialState(nvrhi::ResourceStates::ShaderResource)
+            .setKeepInitialState(true);
+
+        transcodeTask.color = m_device->createTexture(colorTextureDesc);
+        if (!transcodeTask.color)
+            return false;
+
+        bool compressThisTexture = enableBlockCompression && transcodeTask.bcFormat != ntc::BlockCompressedFormat::None;
+
+        if (compressThisTexture)
+        {
+            // Create the BCn texture
+            nvrhi::TextureDesc compressedTextureDesc = nvrhi::TextureDesc()
+                .setDimension(nvrhi::TextureDimension::Texture2D)
+                .setFormat(transcodeTask.nvrhiBcFormat)
+                .setWidth(textureSetDesc.width)
+                .setHeight(textureSetDesc.height)
+                .setMipLevels(textureSetDesc.mips)
+                .setDebugName(materialTextureName)
+                .setInitialState(nvrhi::ResourceStates::ShaderResource)
+                .setKeepInitialState(true);
+
+            transcodeTask.compressed = m_device->createTexture(compressedTextureDesc);
+            if (!transcodeTask.compressed)
+                return false;
+
+            // Create the block texture
+            bool const isSmallBlock =
+                (transcodeTask.bcFormat == ntc::BlockCompressedFormat::BC1) ||
+                (transcodeTask.bcFormat == ntc::BlockCompressedFormat::BC4);
+
+            nvrhi::TextureDesc blockTextureDesc = nvrhi::TextureDesc()
+                .setDimension(nvrhi::TextureDimension::Texture2D)
+                .setWidth((textureSetDesc.width + 3) / 4)
+                .setHeight((textureSetDesc.height + 3) / 4)
+                .setFormat(isSmallBlock ? nvrhi::Format::RG32_UINT : nvrhi::Format::RGBA32_UINT)
+                .setDebugName(materialTextureName)
+                .setIsUAV(true)
+                .setInitialState(nvrhi::ResourceStates::UnorderedAccess)
+                .setKeepInitialState(true);
+
+            transcodeTask.blocks = m_device->createTexture(blockTextureDesc);
+            if (!transcodeTask.blocks)
+                return false;
+
+            if (transcodeTask.bcFormat == ntc::BlockCompressedFormat::BC7)
+            {
+                if (!CreateAndLoadModeBufferForTexture(context, ntcFile, textureSetMetadata, transcodeTask,
+                    commandList, materialTextureName))
+                    return false;
+            }
+        }
+
+        // Write descriptor for NTC decompression output
+        // For FSR1 textures: write to half-resolution texture
+        // For non-FSR1 textures: write to full-resolution texture mip 0
+        transcodeTask.mipZeroDescriptor = textureIndex;
+
+        nvrhi::ITexture* decompTarget = useFSR1[textureIndex] ? halfResTextures[textureIndex] : transcodeTask.color;
+        nvrhi::BindingSetItem descriptor = nvrhi::BindingSetItem::Texture_UAV(
+            transcodeTask.mipZeroDescriptor,
+            decompTarget,
+            (transcodeTask.numChannels == 1)
+                ? nvrhi::Format::R8_UNORM
+                : nvrhi::Format::RGBA8_UNORM,
+            nvrhi::TextureSubresourceSet().setBaseMipLevel(0));
+
+        m_graphicsDecompressionPass->WriteDescriptor(descriptor);
+
+        // Create a LoadedTexture object to attach the texture to the material
+        std::shared_ptr<engine::LoadedTexture> loadedTexture = std::make_shared<engine::LoadedTexture>();
+        loadedTexture->texture = compressThisTexture ? transcodeTask.compressed : transcodeTask.color;
+
+        // Count the final texture size in the material's memory consumption metric
+        size_t const textureMemorySize = m_device->getTextureMemoryRequirements(loadedTexture->texture).size;
+        material.transcodedMemorySize += textureMemorySize;
+        
+        // Bind the created texture object to the material texture slot
+        material.*transcodeTask.pMaterialTexture = loadedTexture;
+    }
+
+    commandList->open();
+
+    // Phase 2 - Run NTC decompression to half-resolution textures
+    // We decompress as if this is mip level 0, but to a half-resolution target
+    // This effectively gives us the quality of mip level 1 in terms of NTC reconstruction
+
+    assert(material.ntcLatentsTexture);
+    assert(material.ntcWeightsBuffer);
+
+    m_graphicsDecompressionPass->SetLatentTexture(material.ntcLatentsTexture);
+    m_graphicsDecompressionPass->SetWeightBuffer(material.ntcWeightsBuffer);
+
+    // Check if we have any FSR1 textures or non-FSR1 textures
+    bool hasAnyFSR1Textures = false;
+    bool hasAnyNonFSR1Textures = false;
+    for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+    {
+        if (useFSR1[textureIndex])
+            hasAnyFSR1Textures = true;
+        else
+            hasAnyNonFSR1Textures = true;
+    }
+
+    // Phase 2a - Decompress FSR1 textures to half-resolution (mip level 1)
+    if (hasAnyFSR1Textures)
+    {
+        // Prepare output descriptors for FSR1 textures only
+        std::vector<ntc::OutputTextureDesc> fsr1OutputDescs;
+        for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+        {
+            if (useFSR1[textureIndex])
+            {
+                ntc::OutputTextureDesc outputDesc;
+                TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+                outputDesc.firstChannel = transcodeTask.firstChannel;
+                outputDesc.numChannels = transcodeTask.numChannels;
+                outputDesc.descriptorIndex = transcodeTask.mipZeroDescriptor;
+                outputDesc.rgbColorSpace = transcodeTask.sRGB ? ntc::ColorSpace::sRGB : ntc::ColorSpace::Linear;
+                outputDesc.ditherScale = 1.f / 255.f;
+                fsr1OutputDescs.push_back(outputDesc);
+            }
+        }
+
+        ntc::MakeDecompressionComputePassParameters decompressionParams;
+        decompressionParams.textureSetMetadata = textureSetMetadata;
+        decompressionParams.mipLevel = 1;  // Use mip level 1 for half resolution
+        decompressionParams.firstOutputDescriptorIndex = 0;
+        decompressionParams.firstLatentMipInTexture = g_firstLatentMipInTexture;
+        decompressionParams.pOutputTextures = fsr1OutputDescs.data();
+        decompressionParams.numOutputTextures = int(fsr1OutputDescs.size());
+        decompressionParams.weightType = ntc::InferenceWeightType(material.weightType);
+        ntc::ComputePassDesc decompressionPass;
+        ntc::Status ntcStatus = m_ntcContext->MakeDecompressionComputePass(decompressionParams, &decompressionPass);
+        if (ntcStatus != ntc::Status::Ok)
+        {
+            log::warning("Failed to make a decompression pass for FSR1 textures of material '%s' mip 1, error code = %s: %s",
+                material.name.c_str(), ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
+            commandList->close();
+            return TranscodeMaterial(context, ntcFile, textureSetMetadata, material, commandList, enableBlockCompression);
+        }
+
+        m_graphicsDecompressionPass->ExecuteComputePass(commandList, decompressionPass);
+    }
+
+    // Phase 2b - Decompress non-FSR1 textures to full resolution (mip level 0)
+    if (hasAnyNonFSR1Textures)
+    {
+        // Re-write descriptors for non-FSR1 textures to point to full-res color texture mip 0
+        int descriptorOffset = 0;
+        std::vector<ntc::OutputTextureDesc> nonFsr1OutputDescs;
+        for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+        {
+            if (!useFSR1[textureIndex])
+            {
+                TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+                
+                // Descriptor was already written in Phase 1, just prepare the output desc
+                ntc::OutputTextureDesc outputDesc;
+                outputDesc.firstChannel = transcodeTask.firstChannel;
+                outputDesc.numChannels = transcodeTask.numChannels;
+                outputDesc.descriptorIndex = transcodeTask.mipZeroDescriptor;
+                outputDesc.rgbColorSpace = transcodeTask.sRGB ? ntc::ColorSpace::sRGB : ntc::ColorSpace::Linear;
+                outputDesc.ditherScale = 1.f / 255.f;
+                nonFsr1OutputDescs.push_back(outputDesc);
+            }
+        }
+
+        ntc::MakeDecompressionComputePassParameters decompressionParams;
+        decompressionParams.textureSetMetadata = textureSetMetadata;
+        decompressionParams.mipLevel = 0;  // Full resolution for non-FSR1 textures
+        decompressionParams.firstOutputDescriptorIndex = 0;
+        decompressionParams.firstLatentMipInTexture = g_firstLatentMipInTexture;
+        decompressionParams.pOutputTextures = nonFsr1OutputDescs.data();
+        decompressionParams.numOutputTextures = int(nonFsr1OutputDescs.size());
+        decompressionParams.weightType = ntc::InferenceWeightType(material.weightType);
+        ntc::ComputePassDesc decompressionPass;
+        ntc::Status ntcStatus = m_ntcContext->MakeDecompressionComputePass(decompressionParams, &decompressionPass);
+        if (ntcStatus != ntc::Status::Ok)
+        {
+            log::warning("Failed to make a decompression pass for non-FSR1 textures of material '%s' mip 0, error code = %s: %s",
+                material.name.c_str(), ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
+            commandList->close();
+            return TranscodeMaterial(context, ntcFile, textureSetMetadata, material, commandList, enableBlockCompression);
+        }
+
+        m_graphicsDecompressionPass->ExecuteComputePass(commandList, decompressionPass);
+    }
+
+    // DEBUG: Close command list and execute to save half-resolution textures (before FSR1)
+    commandList->close();
+    m_device->executeCommandList(commandList);
+    m_device->waitForIdle();
+    
+    // Save half-resolution textures (NTC decompressed, before FSR1) - only for FSR1 textures
+    for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+    {
+        if (!useFSR1[textureIndex])
+            continue;
+        TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+        std::string texName = material.name + "_" + std::string(transcodeTask.name) + "_before_fsr1";
+        SaveDebugTexture(m_device, halfResTextures[textureIndex], "C:/Coding/RTXNTC/output/helmet", texName, transcodeTask.numChannels);
+    }
+    
+    // Re-open command list for FSR1 pass
+    commandList->open();
+
+    // Phase 3 - FSR1 EASU upscale from half-resolution to full-resolution (mip 0) - only for FSR1 textures
+    if (hasAnyFSR1Textures)
+    {
+        commandList->beginMarker("FSR1 EASU Upscale");
+        
+        for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+        {
+            if (!useFSR1[textureIndex])
+                continue;
+            
+            TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+            
+            // Transition half-res texture to SRV for reading
+            commandList->setTextureState(halfResTextures[textureIndex], nvrhi::AllSubresources,
+                nvrhi::ResourceStates::ShaderResource);
+            
+            // Transition full-res texture to UAV for writing
+            commandList->setTextureState(transcodeTask.color, nvrhi::TextureSubresourceSet().setBaseMipLevel(0).setNumMipLevels(1),
+                nvrhi::ResourceStates::UnorderedAccess);
+        }
+        commandList->commitBarriers();
+
+        for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+        {
+            if (!useFSR1[textureIndex])
+                continue;
+            
+            TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+            
+            // Execute FSR1 EASU to upscale from half-res to full-res
+            if (!m_fsr1UpscalePass->ExecuteEASU(commandList,
+                                                halfResTextures[textureIndex],
+                                                transcodeTask.color,
+                                                halfWidth, halfHeight,
+                                                textureSetDesc.width, textureSetDesc.height,
+                                                0,  // inputMipLevel
+                                                0,  // outputMipLevel (mip 0)
+                                                transcodeTask.numChannels,
+                                                transcodeTask.sRGB))
+            {
+                log::warning("Failed to execute FSR1 EASU for texture %d of material '%s'",
+                    textureIndex, material.name.c_str());
+            }
+        }
+        
+        commandList->endMarker();
+    }
+
+    // DEBUG: Close command list and execute to save full-resolution textures (after FSR1)
+    commandList->close();
+    m_device->executeCommandList(commandList);
+    m_device->waitForIdle();
+    
+    // Save full-resolution textures (after FSR1 upscale) - only for FSR1 textures
+    for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+    {
+        if (!useFSR1[textureIndex])
+            continue;
+        TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+        std::string texName = material.name + "_" + std::string(transcodeTask.name) + "_after_fsr1";
+        SaveDebugTexture(m_device, transcodeTask.color, "C:/Coding/RTXNTC/output/helmet", texName, transcodeTask.numChannels);
+    }
+    
+    // Re-open command list for remaining mip levels
+    commandList->open();
+
+    // Phase 4 - Generate remaining mip levels using standard NTC decompression
+    // For mip levels 1 and below, we use standard NTC decompression since they are 
+    // already at or below our half-resolution intermediate size
+    
+    // Re-create outputTextureDescs for all textures (used for remaining mip levels)
+    std::vector<ntc::OutputTextureDesc> outputTextureDescs;
+    outputTextureDescs.resize(textureCount);
+    
+    // Re-write descriptors for full-resolution texture mips
+    for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+    {
+        TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+        transcodeTask.mipZeroDescriptor = textureSetDesc.mips * textureIndex;
+        
+        // Initialize outputTextureDesc for this texture
+        ntc::OutputTextureDesc& outputDesc = outputTextureDescs[textureIndex];
+        outputDesc.firstChannel = transcodeTask.firstChannel;
+        outputDesc.numChannels = transcodeTask.numChannels;
+        outputDesc.descriptorIndex = transcodeTask.mipZeroDescriptor;
+        outputDesc.rgbColorSpace = transcodeTask.sRGB ? ntc::ColorSpace::sRGB : ntc::ColorSpace::Linear;
+        outputDesc.ditherScale = 1.f / 255.f;
+        
+        for (int mipLevel = 1; mipLevel < textureSetDesc.mips; ++mipLevel)
+        {
+            int descriptorIndex = transcodeTask.mipZeroDescriptor + mipLevel;
+
+            nvrhi::BindingSetItem descriptor = nvrhi::BindingSetItem::Texture_UAV(
+                descriptorIndex,
+                transcodeTask.color,
+                (transcodeTask.numChannels == 1)
+                    ? nvrhi::Format::R8_UNORM
+                    : nvrhi::Format::RGBA8_UNORM,
+                nvrhi::TextureSubresourceSet().setBaseMipLevel(mipLevel));
+
+            m_graphicsDecompressionPass->WriteDescriptor(descriptor);
+        }
+    }
+
+    // Decompress remaining mip levels (1 and above)
+    uint32_t successfulMipLevelMask = 1;  // Mip 0 already done
+    for (int mipLevel = 1; mipLevel < textureSetDesc.mips; ++mipLevel)
+    {
+        // Transition textures to UAV for this mip level
+        for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+        {
+            TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+            commandList->setTextureState(transcodeTask.color, 
+                nvrhi::TextureSubresourceSet().setBaseMipLevel(mipLevel).setNumMipLevels(1),
+                nvrhi::ResourceStates::UnorderedAccess);
+        }
+        commandList->commitBarriers();
+
+        ntc::MakeDecompressionComputePassParameters decompressionParams;
+        decompressionParams.textureSetMetadata = textureSetMetadata;
+        decompressionParams.mipLevel = mipLevel;
+        decompressionParams.firstOutputDescriptorIndex = mipLevel;
+        decompressionParams.firstLatentMipInTexture = g_firstLatentMipInTexture;
+        decompressionParams.pOutputTextures = outputTextureDescs.data();
+        decompressionParams.numOutputTextures = int(outputTextureDescs.size());
+        decompressionParams.weightType = ntc::InferenceWeightType(material.weightType);
+        ntc::ComputePassDesc decompressionPass;
+        ntc::Status ntcStatus = m_ntcContext->MakeDecompressionComputePass(decompressionParams, &decompressionPass);
+        if (ntcStatus != ntc::Status::Ok)
+        {
+            log::warning("Failed to make a decompression pass for material '%s' mip %d, error code = %s: %s",
+                material.name.c_str(), mipLevel, ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
+            continue;
+        }
+
+        m_graphicsDecompressionPass->ExecuteComputePass(commandList, decompressionPass);
+        successfulMipLevelMask |= (1 << mipLevel);
+    }
+
+    // Phase 5 - Compress all mips of the color textures into BCn, where necessary
+    for (TextureTranscodeTask const& transcodeTask : material.transcodeMapping)
+    {
+        if (!transcodeTask.compressed)
+            continue;
+
+        float const alphaThreshold = 1.f / 255.f;
+        
+        for (int mipLevel = 0; mipLevel < textureSetDesc.mips; ++mipLevel)
+        {
+            if ((successfulMipLevelMask & (1 << mipLevel)) == 0)
+                continue;
+
+            int const mipWidth = std::max(textureSetDesc.width >> mipLevel, 1);
+            int const mipHeight = std::max(textureSetDesc.height >> mipLevel, 1);
+
+            ntc::MakeBlockCompressionComputePassParameters compressionParams;
+            compressionParams.srcRect.width = mipWidth;
+            compressionParams.srcRect.height = mipHeight;
+            compressionParams.dstFormat = transcodeTask.bcFormat;
+            compressionParams.alphaThreshold = alphaThreshold;
+            nvrhi::IBuffer* modeBuffer = nullptr;
+            if (transcodeTask.bc7ModeBuffer && transcodeTask.bc7ModeBufferMipRanges[mipLevel].byteSize != 0)
+            {
+                compressionParams.modeBufferSource = ntc::BlockCompressionModeBufferSource::TextureSet;
+                compressionParams.modeBufferByteOffset = transcodeTask.bc7ModeBufferMipRanges[mipLevel].byteOffset;
+                compressionParams.modeBufferInfo.textureSet.texture = transcodeTask.metadata;
+                compressionParams.modeBufferInfo.textureSet.mipLevel = mipLevel;
+                modeBuffer = transcodeTask.bc7ModeBuffer;
+            }
+            else
+            {
+                compressionParams.modeBufferSource = ntc::BlockCompressionModeBufferSource::None;
+            }
+            ntc::ComputePassDesc compressionPass;
+            ntc::Status ntcStatus = m_ntcContext->MakeBlockCompressionComputePass(compressionParams, &compressionPass);
+            if (ntcStatus != ntc::Status::Ok)
+            {
+                log::warning("Failed to make a block compression pass for material '%s', error code = %s: %s",
+                    material.name.c_str(), ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
+                continue;
+            }
+
+            nvrhi::Format const inputFormat = (transcodeTask.numChannels == 1)
+                ? nvrhi::Format::R8_UNORM
+                : nvrhi::Format::RGBA8_UNORM;
+
+            if (!m_graphicsBlockCompressionPass->ExecuteComputePass(commandList, compressionPass,
+                transcodeTask.color, inputFormat, mipLevel, modeBuffer, transcodeTask.blocks, 0))
+                continue;
+            
+            int const mipWidthBlocks = (mipWidth + 3) / 4;
+            int const mipHeightBlocks = (mipHeight + 3) / 4;
+
+            commandList->copyTexture(transcodeTask.compressed, nvrhi::TextureSlice().setMipLevel(mipLevel),
+                transcodeTask.blocks, nvrhi::TextureSlice().setWidth(mipWidthBlocks).setHeight(mipHeightBlocks));
+        }
+    }
+    
+    commandList->close();
+    m_device->executeCommandList(commandList);
+
+    // Cleanup - release the intermediate textures
+    halfResTextures.clear();
+
+    for (TextureTranscodeTask& transcodeTask : material.transcodeMapping)
+    {
+        transcodeTask.ReleaseTextures();
+    }
+
+    // Clear the binding set caches
+    m_graphicsBlockCompressionPass->ClearBindingSetCache();
+    m_graphicsDecompressionPass->ClearBindingSetCache();
+    m_fsr1UpscalePass->ClearBindingSetCache();
+
+    // We use custom texture packing that puts metalness and roughness into one NTC "texture"
+    // with Metalness in R channel and Roughness in G channel.
+    // Note: Only set this flag when Inference on Load is active, otherwise we get rendering corruption
+    // because reference materials store ORM in that order.
+    material.metalnessInRedChannel = true;
+
+    log::debug("TranscodeMaterialWithFSR1 completed for material '%s'", material.name.c_str());
     return true;
 }
