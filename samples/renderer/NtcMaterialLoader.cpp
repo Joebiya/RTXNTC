@@ -1897,8 +1897,38 @@ bool NtcMaterialLoader::TranscodeMaterialWithFSR1(ntc::IContext* context, ntc::I
     commandList->open();
 
     // Phase 3 - FSR1 EASU upscale from half-resolution to full-resolution (mip 0) - only for FSR1 textures
+    // Create intermediate textures for RCAS (we need separate input/output for the sharpening pass)
+    std::vector<nvrhi::TextureHandle> easuOutputTextures;
+    easuOutputTextures.resize(textureCount);
+
     if (hasAnyFSR1Textures)
     {
+        // Create intermediate EASU output textures for RCAS input
+        for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+        {
+            if (!useFSR1[textureIndex])
+                continue;
+            
+            TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+            std::string const materialTextureName = material.name + ":" + std::string(transcodeTask.name) + "_EasuOut";
+            
+            nvrhi::TextureDesc easuOutDesc = nvrhi::TextureDesc()
+                .setDimension(nvrhi::TextureDimension::Texture2D)
+                .setWidth(textureSetDesc.width)
+                .setHeight(textureSetDesc.height)
+                .setMipLevels(1)  // Only mip 0 for EASU output
+                .setFormat((transcodeTask.numChannels == 1)
+                    ? nvrhi::Format::R8_UNORM
+                    : nvrhi::Format::RGBA8_UNORM)
+                .setDebugName(materialTextureName)
+                .setIsUAV(true)
+                .setInitialState(nvrhi::ResourceStates::UnorderedAccess)
+                .setKeepInitialState(true);
+
+            easuOutputTextures[textureIndex] = m_device->createTexture(easuOutDesc);
+        }
+
+        // Phase 3a - FSR1 EASU: Upscale from half-res to full-res (into intermediate texture)
         commandList->beginMarker("FSR1 EASU Upscale");
         
         for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
@@ -1912,7 +1942,50 @@ bool NtcMaterialLoader::TranscodeMaterialWithFSR1(ntc::IContext* context, ntc::I
             commandList->setTextureState(halfResTextures[textureIndex], nvrhi::AllSubresources,
                 nvrhi::ResourceStates::ShaderResource);
             
-            // Transition full-res texture to UAV for writing
+            // EASU output texture is already in UAV state from creation
+        }
+        commandList->commitBarriers();
+
+        for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+        {
+            if (!useFSR1[textureIndex])
+                continue;
+            
+            TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+            
+            // Execute FSR1 EASU to upscale from half-res to full-res (into intermediate texture)
+            if (!m_fsr1UpscalePass->ExecuteEASU(commandList,
+                                                halfResTextures[textureIndex],
+                                                easuOutputTextures[textureIndex],
+                                                halfWidth, halfHeight,
+                                                textureSetDesc.width, textureSetDesc.height,
+                                                0,  // inputMipLevel
+                                                0,  // outputMipLevel (mip 0)
+                                                transcodeTask.numChannels,
+                                                transcodeTask.sRGB))
+            {
+                log::warning("Failed to execute FSR1 EASU for texture %d of material '%s'",
+                    textureIndex, material.name.c_str());
+            }
+        }
+        
+        commandList->endMarker();
+
+        // Phase 3b - FSR1 RCAS: Sharpen the upscaled texture
+        commandList->beginMarker("FSR1 RCAS Sharpen");
+        
+        for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+        {
+            if (!useFSR1[textureIndex])
+                continue;
+            
+            TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+            
+            // Transition EASU output to SRV for reading
+            commandList->setTextureState(easuOutputTextures[textureIndex], nvrhi::AllSubresources,
+                nvrhi::ResourceStates::ShaderResource);
+            
+            // Transition final color texture to UAV for writing
             commandList->setTextureState(transcodeTask.color, nvrhi::TextureSubresourceSet().setBaseMipLevel(0).setNumMipLevels(1),
                 nvrhi::ResourceStates::UnorderedAccess);
         }
@@ -1925,18 +1998,20 @@ bool NtcMaterialLoader::TranscodeMaterialWithFSR1(ntc::IContext* context, ntc::I
             
             TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
             
-            // Execute FSR1 EASU to upscale from half-res to full-res
-            if (!m_fsr1UpscalePass->ExecuteEASU(commandList,
-                                                halfResTextures[textureIndex],
+            // Execute FSR1 RCAS to sharpen the upscaled texture
+            // Sharpness: 0.0 = max sharpening, 1.0 = no sharpening
+            // Using a more conservative value to avoid excessive graininess.
+            // 0.0 is maximum, 0.2 is a good default.
+            float const rcasSharpness = 0.2f;
+            if (!m_fsr1UpscalePass->ExecuteRCAS(commandList,
+                                                easuOutputTextures[textureIndex],
                                                 transcodeTask.color,
-                                                halfWidth, halfHeight,
                                                 textureSetDesc.width, textureSetDesc.height,
-                                                0,  // inputMipLevel
-                                                0,  // outputMipLevel (mip 0)
-                                                transcodeTask.numChannels,
-                                                transcodeTask.sRGB))
+                                                rcasSharpness,
+                                                0,  // mipLevel
+                                                transcodeTask.numChannels))
             {
-                log::warning("Failed to execute FSR1 EASU for texture %d of material '%s'",
+                log::warning("Failed to execute FSR1 RCAS for texture %d of material '%s'",
                     textureIndex, material.name.c_str());
             }
         }
@@ -2099,6 +2174,7 @@ bool NtcMaterialLoader::TranscodeMaterialWithFSR1(ntc::IContext* context, ntc::I
 
     // Cleanup - release the intermediate textures
     halfResTextures.clear();
+    easuOutputTextures.clear();
 
     for (TextureTranscodeTask& transcodeTask : material.transcodeMapping)
     {

@@ -8,3 +8,8 @@
 /assets/testscratch
 /external/dx12-agility-sdk
 /external/DirectStorage
+
+*.png
+*.ntc
+GEMINI.md
+RTXNTC-Library/

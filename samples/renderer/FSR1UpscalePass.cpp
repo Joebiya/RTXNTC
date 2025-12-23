@@ -69,26 +69,16 @@ void FSR1UpscalePass::SetupEasuConstants(FSR1EasuConstants& constants,
 // FSR1 RCAS constant setup
 void FSR1UpscalePass::SetupRcasConstants(FSR1RcasConstants& constants, float sharpness)
 {
-    // Sharpness value: 0.0 = max sharpness, 2.0 = no sharpening
-    // The RCAS algorithm uses a negative limit value in the shader.
-    // We compute the limit based on sharpness and store it directly.
-    // 
-    // FSR1 RCAS uses: lobe = max(-con0.x, min(..., 0.0)) * nz
-    // So con0.x should be a positive value that limits the maximum sharpening.
-    // When sharpness = 0.0, we want maximum sharpening (con0.x close to 0)
-    // When sharpness = 2.0, we want no sharpening (con0.x = 1.0, which makes lobe = 0)
+    // Sharpness value: 0.0 = max sharpening, 1.0 = no sharpening
+    // The shader reads this directly and uses it to scale the sharpening amount
     
-    // Clamp sharpness to valid range [0, 2]
-    sharpness = std::max(0.0f, std::min(sharpness, 2.0f));
+    // Clamp sharpness to valid range [0, 1]
+    sharpness = std::max(0.0f, std::min(sharpness, 1.0f));
     
-    // Convert to the limit value: at sharpness=0 -> limit~=0.0, at sharpness=2 -> limit=1.0
-    // This makes the max() in shader return values closer to 0 as sharpness increases
-    float limit = sharpness * 0.5f;  // Maps [0,2] to [0,1]
-    
-    constants.const0[0] = AU1_AF1(limit);
-    constants.const0[1] = AU1_AF1(limit);
-    constants.const0[2] = AU1_AF1(limit);
-    constants.const0[3] = AU1_AF1(limit);
+    constants.const0[0] = AU1_AF1(sharpness);
+    constants.const0[1] = AU1_AF1(sharpness);
+    constants.const0[2] = AU1_AF1(sharpness);
+    constants.const0[3] = AU1_AF1(sharpness);
 }
 
 bool FSR1UpscalePass::Init()

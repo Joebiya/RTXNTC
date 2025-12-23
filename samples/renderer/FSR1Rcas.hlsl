@@ -11,12 +11,12 @@
  */
 
 // FSR1 RCAS (Robust Contrast Adaptive Sharpening) Compute Shader
-// Based on AMD FidelityFX Super Resolution 1.0
+// Based on AMD FidelityFX CAS/RCAS algorithm
 
 // Constants from CPU
 cbuffer FSR1Constants : register(b0)
 {
-    uint4 Const0; // Sharpening parameters
+    uint4 Const0; // Const0.x = sharpness (as float bits), 0.0 = max, 1.0 = none
 }
 
 // Input/Output textures
@@ -28,75 +28,118 @@ Texture2D<float4> InputTexture : register(t0);
 RWTexture2D<float4> OutputTexture : register(u0);
 #endif
 
-// Helper functions - reinterpret bits
+// Helper functions
 float AF1_AU1(uint a) { return asfloat(a); }
 
-// Main RCAS function
-float3 FsrRcasF(uint2 ip, uint4 con0)
+// Get texture dimensions
+uint2 GetTextureDimensions()
 {
-    // Load center and neighbors
-    int2 sp = int2(ip);
-    
+    uint w, h;
+    InputTexture.GetDimensions(w, h);
+    return uint2(w, h);
+}
+
+// Safe texture load with boundary clamping
 #if SINGLE_CHANNEL
-    float b = InputTexture.Load(int3(sp.x, sp.y - 1, 0));
-    float d = InputTexture.Load(int3(sp.x - 1, sp.y, 0));
-    float e = InputTexture.Load(int3(sp, 0));
-    float f = InputTexture.Load(int3(sp.x + 1, sp.y, 0));
-    float h = InputTexture.Load(int3(sp.x, sp.y + 1, 0));
-    
-    float3 bC = float3(b, b, b);
-    float3 dC = float3(d, d, d);
-    float3 eC = float3(e, e, e);
-    float3 fC = float3(f, f, f);
-    float3 hC = float3(h, h, h);
+float3 SafeLoad(int2 pos, uint2 dims)
+{
+    pos = clamp(pos, int2(0, 0), int2(dims) - int2(1, 1));
+    float v = InputTexture.Load(int3(pos, 0));
+    return float3(v, v, v);
+}
 #else
-    float3 bC = InputTexture.Load(int3(sp.x, sp.y - 1, 0)).rgb;
-    float3 dC = InputTexture.Load(int3(sp.x - 1, sp.y, 0)).rgb;
-    float3 eC = InputTexture.Load(int3(sp, 0)).rgb;
-    float3 fC = InputTexture.Load(int3(sp.x + 1, sp.y, 0)).rgb;
-    float3 hC = InputTexture.Load(int3(sp.x, sp.y + 1, 0)).rgb;
+float3 SafeLoad(int2 pos, uint2 dims)
+{
+    pos = clamp(pos, int2(0, 0), int2(dims) - int2(1, 1));
+    return InputTexture.Load(int3(pos, 0)).rgb;
+}
 #endif
+
+// FSR1 RCAS: Contrast Adaptive Sharpening
+// Uses a 3x3 neighborhood to apply edge-aware sharpening
+float3 FsrRcasF(int2 pos, uint2 dims, float sharpness)
+{
+    // If sharpness >= 1.0, no sharpening - return center pixel
+    if (sharpness >= 1.0)
+    {
+        return SafeLoad(pos, dims);
+    }
     
-    // Luma times 2
-    float bL = bC.g + 0.5 * (bC.r + bC.b);
-    float dL = dC.g + 0.5 * (dC.r + dC.b);
-    float eL = eC.g + 0.5 * (eC.r + eC.b);
-    float fL = fC.g + 0.5 * (fC.r + fC.b);
-    float hL = hC.g + 0.5 * (hC.r + hC.b);
+    // Load 3x3 neighborhood (cross pattern is sufficient for RCAS)
+    //   a b c
+    //   d e f
+    //   g h i
     
-    // Noise detection
-    float nz = 0.25 * (bL + dL + fL + hL) - eL;
-    nz = saturate(abs(nz) * rcp(max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL) + (1.0/256.0)));
-    nz = -0.5 * nz + 1.0;
+    float3 a = SafeLoad(pos + int2(-1, -1), dims);
+    float3 b = SafeLoad(pos + int2( 0, -1), dims);
+    float3 c = SafeLoad(pos + int2( 1, -1), dims);
+    float3 d = SafeLoad(pos + int2(-1,  0), dims);
+    float3 e = SafeLoad(pos, dims);  // Center
+    float3 f = SafeLoad(pos + int2( 1,  0), dims);
+    float3 g = SafeLoad(pos + int2(-1,  1), dims);
+    float3 h = SafeLoad(pos + int2( 0,  1), dims);
+    float3 i = SafeLoad(pos + int2( 1,  1), dims);
     
-    // Min and max of ring
-    float3 mn4 = min(min(bC, dC), min(fC, hC));
-    float3 mx4 = max(max(bC, dC), max(fC, hC));
+    // Compute min/max of the cross (b, d, e, f, h)
+    float3 mnCross = min(min(min(b, d), min(e, f)), h);
+    float3 mxCross = max(max(max(b, d), max(e, f)), h);
     
-    // Immediate constants for peak sharpening
-    float2 peakC = float2(1.0, -4.0);
+    // Compute min/max including corners
+    float3 mn = min(min(min(a, c), min(g, i)), mnCross);
+    float3 mx = max(max(max(a, c), max(g, i)), mxCross);
     
-    // Limiters
-    float3 hitMin = mn4 * rcp(4.0 * mx4);
-    float3 hitMax = (peakC.x - mx4) * rcp(4.0 * mn4 + peakC.y);
-    float3 lobeRGB = max(-hitMin, hitMax);
-    float lobe = max(-AF1_AU1(con0.x), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * nz;
+    // Compute the sharpening amount based on local contrast
+    // This is the "Robust" part of RCAS.
+    // It reduces sharpening in high-contrast areas to avoid ringing.
+    float3 range = mx - mn;
+    float3 amp = saturate(1.0 - range);
     
-    // Apply
-    float rcpL = rcp(4.0 * lobe + 1.0);
-    float3 pix = (lobe * (bC + dC + fC + hC) + eC) * rcpL;
+    // The sharpening weight - negative means sharpening
+    // We compute: output = e + w * (e - avg_neighbors)
+    // Which is equivalent to: output = e * (1 + 4w) - w * (b + d + f + h)
     
-    return pix;
+    // Base sharpening strength (0 to 0.25)
+    // AMD's RCAS uses about 0.25 max
+    float baseStrength = 0.25 * (1.0 - sharpness);
+    
+    // Modulate by local contrast (per-channel)
+    float3 w = amp * baseStrength;
+    
+    // Apply sharpening using Laplacian
+    // Laplacian = center - average of neighbors
+    // For cross pattern: Laplacian = 4*e - (b + d + f + h)
+    float3 laplacian = 4.0 * e - (b + d + f + h);
+    
+    // Add sharpening
+    float3 result = e + w * laplacian * 0.25;
+    
+    // Clamp to prevent ringing artifacts
+    // The result should stay within [mn, mx] of the neighborhood
+    result = clamp(result, mn, mx);
+    
+    return result;
 }
 
 [numthreads(16, 16, 1)]
 void main(uint3 DTid : SV_DispatchThreadID)
 {
-    float3 color = FsrRcasF(DTid.xy, Const0);
+    uint2 dims = GetTextureDimensions();
+    
+    // Skip if outside texture bounds
+    if (DTid.x >= dims.x || DTid.y >= dims.y)
+        return;
+    
+    // Get sharpness from constants
+    float sharpness = AF1_AU1(Const0.x);
+    
+    // Apply RCAS
+    float3 color = FsrRcasF(int2(DTid.xy), dims, sharpness);
     
 #if SINGLE_CHANNEL
     OutputTexture[DTid.xy] = color.r;
 #else
-    OutputTexture[DTid.xy] = float4(color, 1.0);
+    // Preserve alpha
+    float alpha = InputTexture.Load(int3(DTid.xy, 0)).a;
+    OutputTexture[DTid.xy] = float4(color, alpha);
 #endif
 }

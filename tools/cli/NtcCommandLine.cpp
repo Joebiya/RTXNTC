@@ -28,6 +28,8 @@
 #include "GraphicsPasses.h"
 #include "Utils.h"
 
+// #define MIP_LEVEL 2
+
 namespace fs = std::filesystem;
 
 struct
@@ -545,6 +547,10 @@ bool SaveImagesFromTextureSet(ntc::IContext* context, ntc::ITextureSet* textureS
 
         for (int mip = 0; mip < mips; ++mip)
         {
+#ifdef MIP_LEVEL
+            if (mip != MIP_LEVEL) continue;
+#endif
+            
             int mipWidth = std::max(1, textureSetDesc.width >> mip);
             int mipHeight = std::max(1, textureSetDesc.height >> mip);
 

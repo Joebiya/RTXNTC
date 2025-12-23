@@ -71,14 +71,14 @@ public:
     // @param outputTexture - Sharpened output texture  
     // @param width - Width of the texture
     // @param height - Height of the texture
-    // @param sharpness - Sharpening strength (0.0 = max sharpening, 2.0 = no sharpening)
+    // @param sharpness - Sharpening strength (0.0 = max sharpening, 1.0 = no sharpening)
     // @param mipLevel - Mip level to process
     // @param numChannels - Number of channels (1 for R8, 4 for RGBA8)
     bool ExecuteRCAS(nvrhi::ICommandList* commandList,
                      nvrhi::ITexture* inputTexture,
                      nvrhi::ITexture* outputTexture,
                      uint32_t width, uint32_t height,
-                     float sharpness = 0.5f,
+                     float sharpness = 0.25f,
                      uint32_t mipLevel = 0,
                      int numChannels = 4);
 
