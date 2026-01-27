@@ -18,6 +18,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF) 
 
+option(NTC_ENABLE_TENSORRT_SR "Enable TensorRT-based super resolution in the renderer sample" OFF)
+
 add_executable(ntc-renderer WIN32)
 
 set(implot_dir ${CMAKE_SOURCE_DIR}/external/implot)
@@ -39,6 +41,47 @@ target_sources(ntc-renderer PRIVATE
     ${implot_dir}/implot.cpp
     ${implot_dir}/implot.h
 )
+
+if (NTC_ENABLE_TENSORRT_SR)
+    target_sources(ntc-renderer PRIVATE
+        SuperResolutionTRT.h
+        SuperResolutionTRT.cpp)
+
+    target_compile_definitions(ntc-renderer PRIVATE NTC_ENABLE_TENSORRT_SR=1)
+
+    # CUDA
+    find_package(CUDAToolkit REQUIRED)
+    target_link_libraries(ntc-renderer PRIVATE CUDA::cudart)
+
+    # PNG dumps (debug): use lodepng already vendored in this repo.
+    target_include_directories(ntc-renderer PRIVATE "${CMAKE_SOURCE_DIR}/external/lodepng")
+    target_link_libraries(ntc-renderer PRIVATE lodepng)
+
+    # TensorRT
+    set(TENSORRT_ROOT "C:/TensorRT-10.13.3.9" CACHE PATH "Path to TensorRT root (contains include/ lib/ bin/)")
+    if (NOT EXISTS "${TENSORRT_ROOT}/include/NvInfer.h")
+        message(FATAL_ERROR "TensorRT not found. Set TENSORRT_ROOT to your TensorRT install (expected include/NvInfer.h).")
+    endif()
+
+    target_include_directories(ntc-renderer PRIVATE "${TENSORRT_ROOT}/include")
+
+    if (WIN32)
+        target_link_directories(ntc-renderer PRIVATE "${TENSORRT_ROOT}/lib")
+        target_link_libraries(ntc-renderer PRIVATE nvinfer_10 nvinfer_plugin_10)
+
+        # Copy TensorRT runtime DLLs next to the executable for convenience.
+        foreach(_dll IN ITEMS nvinfer_10.dll nvinfer_plugin_10.dll)
+            if (EXISTS "${TENSORRT_ROOT}/bin/${_dll}")
+                add_custom_command(TARGET ntc-renderer POST_BUILD COMMAND
+                    ${CMAKE_COMMAND} -E copy_if_different "${TENSORRT_ROOT}/bin/${_dll}" "${NTC_BINARY_DIR}/")
+            endif()
+        endforeach()
+    else()
+        # Linux: users typically rely on LD_LIBRARY_PATH; still link against the libs.
+        target_link_directories(ntc-renderer PRIVATE "${TENSORRT_ROOT}/lib")
+        target_link_libraries(ntc-renderer PRIVATE nvinfer nvinfer_plugin)
+    endif()
+endif()
 
 file(GLOB feedback_sources
     feedbackmanager/include/*.h

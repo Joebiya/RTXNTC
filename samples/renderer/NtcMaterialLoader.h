@@ -18,7 +18,13 @@
 #include <unordered_map>
 #include <ntc-utils/DeviceUtils.h>
 
+#include <memory>
+
 #include "feedbackmanager/include/FeedbackManager.h"
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+#include "SuperResolutionTRT.h"
+#endif
 
 struct TextureTranscodeTask;
 struct NtcMaterial;
@@ -60,6 +66,8 @@ public:
     NtcMaterialLoader(nvrhi::IDevice* device)
         : m_device(device)
     { }
+
+    ~NtcMaterialLoader();
     
     bool Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture);
 
@@ -98,6 +106,11 @@ private:
     uint32_t m_texTileBlocksRGOffset = 0;
     uint32_t m_texTileBlocksRGBAOffset = 0;
     std::vector<nvrhi::TextureHandle> m_texTranscodeTiles;
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    // Optional super-resolution module used for load-mode texture transcoding.
+    std::unique_ptr<ntc::SuperResolutionTRT> m_superResolution;
+#endif
 
     bool TranscodeMaterial(ntc::IContext* context, ntc::IStream* ntcFile,
         ntc::ITextureSetMetadata* textureSetMetadata, NtcMaterial& material, nvrhi::ICommandList* commandList,

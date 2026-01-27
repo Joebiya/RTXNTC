@@ -26,8 +26,111 @@
 #include <sstream>
 #include <fstream>
 
+#include <algorithm>
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+#include <chrono>
+#include <iomanip>
+#include <mutex>
+#include <lodepng.h>
+#endif
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+#include "SuperResolutionTRT.h"
+#include <cstdlib>
+#include <cstring>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
+#endif
+
 using namespace donut;
 namespace fs = std::filesystem;
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+namespace
+{
+    static std::mutex g_srLogMutex;
+
+    static std::string SrNowString()
+    {
+        using clock = std::chrono::system_clock;
+        const auto now = clock::now();
+        const auto nowTimeT = clock::to_time_t(now);
+
+        std::tm tmLocal{};
+#if defined(_WIN32)
+        localtime_s(&tmLocal, &nowTimeT);
+#else
+        localtime_r(&nowTimeT, &tmLocal);
+#endif
+
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+
+        std::ostringstream oss;
+        oss << std::put_time(&tmLocal, "%Y-%m-%d %H:%M:%S")
+            << '.' << std::setfill('0') << std::setw(3) << ms.count();
+        return oss.str();
+    }
+
+    static void AppendSrLogLine(const std::string& line)
+    {
+        std::lock_guard<std::mutex> lock(g_srLogMutex);
+        std::ofstream f("log.txt", std::ios::out | std::ios::app);
+        if (!f)
+            return;
+
+        f << '[' << SrNowString() << "] " << line << "\n";
+    }
+
+    static std::string SanitizeFilename(std::string s)
+    {
+        for (char& c : s)
+        {
+            switch (c)
+            {
+            case '<': case '>': case ':': case '"': case '/': case '\\': case '|': case '?': case '*':
+                c = '_';
+                break;
+            default:
+                break;
+            }
+        }
+        return s;
+    }
+
+    static bool WritePngRGBA8(const fs::path& filePath, const uint8_t* rgba, uint32_t w, uint32_t h, std::string* error)
+    {
+        if (!rgba || w == 0 || h == 0)
+        {
+            if (error)
+                *error = "WritePngRGBA8: invalid input.";
+            return false;
+        }
+
+        std::error_code ec;
+        fs::create_directories(filePath.parent_path(), ec);
+
+        // LodePNG expects RGBA8.
+        const std::string outPath = filePath.string();
+        const unsigned err = lodepng_encode32_file(outPath.c_str(), rgba, w, h);
+        if (err != 0)
+        {
+            if (error)
+            {
+                std::ostringstream oss;
+                oss << "lodepng_encode32_file failed: " << lodepng_error_text(err) << " (" << err << ")";
+                *error = oss.str();
+            }
+            return false;
+        }
+        return true;
+    }
+}
+#endif
 
 // Matches the number of textures in donut::engine::Material
 static const uint32_t g_maxTileStagingTextures = 6;
@@ -35,6 +138,8 @@ static const uint32_t g_maxTileStagingTextures = 6;
 // Skip this many largest latent mips when loading texture sets.
 // Set to nonzero for testing purposes.
 static const int g_firstLatentMipInTexture = 0;
+
+NtcMaterialLoader::~NtcMaterialLoader() = default;
 
 bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture)
 {
@@ -165,6 +270,56 @@ bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool deb
     m_texTileColorRGBAOffset = 1 * g_maxTileStagingTextures * TRANSCODE_BATCH_SIZE;
     m_texTileBlocksRGOffset = 2 * g_maxTileStagingTextures * TRANSCODE_BATCH_SIZE;
     m_texTileBlocksRGBAOffset = 3 * g_maxTileStagingTextures * TRANSCODE_BATCH_SIZE;
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    // Optional: enable TensorRT SR by setting an engine path through environment variable.
+    // Example (PowerShell):
+    //   $env:NTC_SR_ENGINE = 'C:\\path\\to\\model.engine'
+    // The integration point is load-mode transcoding in TranscodeMaterial.
+    if (!m_superResolution)
+        m_superResolution = std::make_unique<ntc::SuperResolutionTRT>();
+
+    const char* enginePathEnv = std::getenv("NTC_SR_ENGINE");
+    if (enginePathEnv && enginePathEnv[0])
+    {
+        AppendSrLogLine(std::string("SR init requested. NTC_SR_ENGINE=") + enginePathEnv);
+        std::wstring enginePathW;
+#if defined(_WIN32)
+        // Try UTF-8 first, then fall back to ACP.
+        auto toWide = [](const char* s, UINT cp) -> std::wstring {
+            if (!s) return {};
+            int len = MultiByteToWideChar(cp, 0, s, -1, nullptr, 0);
+            if (len <= 0) return {};
+            std::wstring out;
+            out.resize(size_t(len));
+            MultiByteToWideChar(cp, 0, s, -1, out.data(), len);
+            if (!out.empty() && out.back() == L'\0')
+                out.pop_back();
+            return out;
+        };
+        enginePathW = toWide(enginePathEnv, CP_UTF8);
+        if (enginePathW.empty())
+            enginePathW = toWide(enginePathEnv, CP_ACP);
+#else
+        enginePathW = std::wstring(enginePathEnv, enginePathEnv + std::strlen(enginePathEnv));
+#endif
+
+        std::string srError;
+        if (!m_superResolution->Initialize(enginePathW, &srError))
+        {
+            log::warning("TensorRT SR disabled: failed to initialize engine '%s': %s", enginePathEnv,
+                srError.empty() ? "(no error)" : srError.c_str());
+            AppendSrLogLine(std::string("SR init FAILED: ") + (srError.empty() ? "(no error)" : srError));
+            m_superResolution->Shutdown();
+        }
+        else
+        {
+            log::info("TensorRT SR enabled (engine='%s').", enginePathEnv);
+            AppendSrLogLine(std::string("SR init OK. input=") + m_superResolution->GetInputTensorName() +
+                " output=" + m_superResolution->GetOutputTensorName());
+        }
+    }
+#endif
 
     return true;
 }
@@ -487,8 +642,8 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
 
         ntc::ITextureSetMetadata* textureSetMetadata = material.textureSetMetadata->Get();
         ntc::TextureSetDesc const& textureSetDesc = textureSetMetadata->GetDesc();
-        const uint32_t mipWidth = std::max(1, textureSetDesc.width >> tileInfo.mip);
-        const uint32_t mipHeight = std::max(1, textureSetDesc.height >> tileInfo.mip);
+        const uint32_t mipWidth = std::max<uint32_t>(1u, uint32_t(textureSetDesc.width) >> tileInfo.mip);
+        const uint32_t mipHeight = std::max<uint32_t>(1u, uint32_t(textureSetDesc.height) >> tileInfo.mip);
         int textureCount = int(material.transcodeMapping.size());
         assert(textureCount <= g_maxTileStagingTextures); // Maximum number of textures supported
 
@@ -589,8 +744,8 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
 
         ntc::ITextureSetMetadata* textureSetMetadata = material.textureSetMetadata->Get();
         ntc::TextureSetDesc const& textureSetDesc = textureSetMetadata->GetDesc();
-        const uint32_t mipWidth = std::max(1, textureSetDesc.width >> tileInfo.mip);
-        const uint32_t mipHeight = std::max(1, textureSetDesc.height >> tileInfo.mip);
+        const uint32_t mipWidth = std::max<uint32_t>(1u, uint32_t(textureSetDesc.width) >> tileInfo.mip);
+        const uint32_t mipHeight = std::max<uint32_t>(1u, uint32_t(textureSetDesc.height) >> tileInfo.mip);
         int textureCount = int(material.transcodeMapping.size());
         assert(textureCount <= g_maxTileStagingTextures); // Maximum number of textures supported
 
@@ -697,8 +852,8 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
 
         ntc::ITextureSetMetadata* textureSetMetadata = material.textureSetMetadata->Get();
         ntc::TextureSetDesc const& textureSetDesc = textureSetMetadata->GetDesc();
-        const uint32_t mipWidth = std::max(1, textureSetDesc.width >> tileInfo.mip);
-        const uint32_t mipHeight = std::max(1, textureSetDesc.height >> tileInfo.mip);
+        const uint32_t mipWidth = std::max<uint32_t>(1u, uint32_t(textureSetDesc.width) >> tileInfo.mip);
+        const uint32_t mipHeight = std::max<uint32_t>(1u, uint32_t(textureSetDesc.height) >> tileInfo.mip);
         int textureCount = int(material.transcodeMapping.size());
         assert(textureCount <= g_maxTileStagingTextures); // Maximum number of textures supported
 
@@ -797,6 +952,23 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
     // Phase 1 - Create textures (color, block, BCn) and write descriptors for NTC decompression
 
     ntc::TextureSetDesc const& textureSetDesc = textureSetMetadata->GetDesc();
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    const bool srAvailable = (m_superResolution && m_superResolution->IsInitialized());
+    const bool srPotentiallyUseful = srAvailable && textureSetDesc.mips > 1;
+
+    if (srAvailable)
+    {
+        std::ostringstream oss;
+        oss << "SR available for material '" << material.name << "' (texSet "
+            << textureSetDesc.width << "x" << textureSetDesc.height << ", mips=" << textureSetDesc.mips << ")";
+        AppendSrLogLine(oss.str());
+    }
+
+    std::vector<bool> srEligible;
+    srEligible.resize(size_t(textureCount), false);
+#endif
+
     for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
     {
         TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
@@ -901,6 +1073,13 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
         
         // Bind the created texture object to the material texture slot
         material.*transcodeTask.pMaterialTexture = loadedTexture;
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        // First integration: apply SR only to textures that have at least 3 channels.
+        // (Avoids ORM-like 2-channel textures; normals etc. may still be included if 3ch.)
+        if (srPotentiallyUseful && transcodeTask.numChannels >= 3)
+            srEligible[size_t(textureIndex)] = true;
+#endif
     }
 
     commandList->open();
@@ -948,6 +1127,33 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
     uint32_t successfulMipLevelMask = 0;
     for (int mipLevel = 0; mipLevel < textureSetDesc.mips; ++mipLevel)
     {
+        // If SR is enabled, skip NTC decompression of mip0 for SR-eligible textures.
+        // We'll decode mip1 and below, then generate mip0 via SR.
+        std::vector<ntc::OutputTextureDesc> outputTextureDescsMip0;
+        ntc::OutputTextureDesc const* pOutputDescs = outputTextureDescs.data();
+        int numOutputDescs = int(outputTextureDescs.size());
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        if (mipLevel == 0 && srPotentiallyUseful)
+        {
+            outputTextureDescsMip0.reserve(outputTextureDescs.size());
+            for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+            {
+                if (!srEligible[size_t(textureIndex)])
+                    outputTextureDescsMip0.push_back(outputTextureDescs[size_t(textureIndex)]);
+            }
+
+            if (outputTextureDescsMip0.empty())
+            {
+                // No textures need mip0 decompression in this mode.
+                continue;
+            }
+
+            pOutputDescs = outputTextureDescsMip0.data();
+            numOutputDescs = int(outputTextureDescsMip0.size());
+        }
+#endif
+
         // Obtain the description of the decompression pass from LibNTC.
         // The description includes the shader code, weights, and constants.
         ntc::MakeDecompressionComputePassParameters decompressionParams;
@@ -956,8 +1162,8 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
         // This index is added to descriptorIndex from the outputTextureDescs array, so the indexing math works out
         decompressionParams.firstOutputDescriptorIndex = mipLevel;
         decompressionParams.firstLatentMipInTexture = g_firstLatentMipInTexture;
-        decompressionParams.pOutputTextures = outputTextureDescs.data();
-        decompressionParams.numOutputTextures = int(outputTextureDescs.size());
+        decompressionParams.pOutputTextures = pOutputDescs;
+        decompressionParams.numOutputTextures = numOutputDescs;
         decompressionParams.weightType = ntc::InferenceWeightType(material.weightType);
         ntc::ComputePassDesc decompressionPass;
         ntc::Status ntcStatus = m_ntcContext->MakeDecompressionComputePass(decompressionParams, &decompressionPass);
@@ -975,6 +1181,226 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
         successfulMipLevelMask |= (1 << mipLevel);
     }
 
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    // SR step (load mode): read back mip1, run SR, write mip0.
+    // Note: this uses CPU staging for simplicity.
+    if (srPotentiallyUseful)
+    {
+        bool anySrTargets = false;
+        for (bool b : srEligible)
+            anySrTargets |= b;
+
+        const bool mip1Decoded = (successfulMipLevelMask & (1u << 1)) != 0;
+        if (anySrTargets && mip1Decoded)
+        {
+            {
+                int eligibleCount = 0;
+                for (bool b : srEligible)
+                    eligibleCount += b ? 1 : 0;
+                std::ostringstream oss;
+                oss << "SR start material='" << material.name << "' eligibleTextures=" << eligibleCount
+                    << " src(mip1)=" << (textureSetDesc.width >> 1) << "x" << (textureSetDesc.height >> 1)
+                    << " dst(mip0)=" << textureSetDesc.width << "x" << textureSetDesc.height;
+                AppendSrLogLine(oss.str());
+            }
+
+            const uint32_t srcW = (textureSetDesc.width > 1u) ? (uint32_t(textureSetDesc.width) >> 1) : 1u;
+            const uint32_t srcH = (textureSetDesc.height > 1u) ? (uint32_t(textureSetDesc.height) >> 1) : 1u;
+            const uint32_t dstW = textureSetDesc.width;
+            const uint32_t dstH = textureSetDesc.height;
+
+            struct SrWorkItem
+            {
+                TextureTranscodeTask* task = nullptr;
+                nvrhi::StagingTextureHandle stagingMip1;
+                std::vector<uint8_t> mip1RGBA;
+                std::vector<uint8_t> mip0RGBA;
+            };
+
+            std::vector<SrWorkItem> work;
+            work.reserve(size_t(textureCount));
+
+            // Create staging textures and issue GPU->CPU copies for mip1.
+            for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+            {
+                if (!srEligible[size_t(textureIndex)])
+                    continue;
+
+                TextureTranscodeTask& task = material.transcodeMapping[textureIndex];
+                if (!task.color)
+                    continue;
+
+                nvrhi::TextureDesc stagingDesc = task.color->getDesc();
+                stagingDesc.setWidth(srcW);
+                stagingDesc.setHeight(srcH);
+                stagingDesc.setMipLevels(1);
+                stagingDesc.setIsUAV(false);
+                stagingDesc.setIsTypeless(false);
+                stagingDesc.setFormat(nvrhi::Format::RGBA8_UNORM);
+                stagingDesc.setDebugName(std::string(task.color->getDesc().debugName) + " SR mip1 staging");
+
+                SrWorkItem item;
+                item.task = &task;
+                item.stagingMip1 = m_device->createStagingTexture(stagingDesc, nvrhi::CpuAccessMode::Read);
+                if (!item.stagingMip1)
+                {
+                    log::warning("Failed to create staging texture for SR (material '%s').", material.name.c_str());
+                    continue;
+                }
+
+                // Ensure mip1 is in CopySource state for the copy.
+                commandList->setTextureState(task.color,
+                    nvrhi::TextureSubresourceSet().setBaseMipLevel(1).setNumMipLevels(1),
+                    nvrhi::ResourceStates::CopySource);
+
+                work.push_back(std::move(item));
+            }
+
+            if (!work.empty())
+            {
+                commandList->commitBarriers();
+
+                for (SrWorkItem& item : work)
+                {
+                    commandList->copyTexture(
+                        item.stagingMip1,
+                        nvrhi::TextureSlice().setMipLevel(0),
+                        item.task->color,
+                        nvrhi::TextureSlice().setMipLevel(1));
+                }
+
+                // Execute the decompression+copy work so we can map the staging textures on CPU.
+                commandList->close();
+                m_device->executeCommandList(commandList);
+
+                bool srOk = true;
+                for (SrWorkItem& item : work)
+                {
+                    size_t rowPitch = 0;
+                    uint8_t const* mapped = static_cast<uint8_t const*>(m_device->mapStagingTexture(
+                        item.stagingMip1,
+                        nvrhi::TextureSlice().setMipLevel(0),
+                        nvrhi::CpuAccessMode::Read,
+                        &rowPitch));
+                    if (!mapped)
+                    {
+                        log::warning("Failed to map SR staging texture (material '%s').", material.name.c_str());
+                        srOk = false;
+                        break;
+                    }
+
+                    const size_t dstRowPitch = size_t(srcW) * 4;
+                    item.mip1RGBA.resize(dstRowPitch * size_t(srcH));
+                    for (uint32_t row = 0; row < srcH; ++row)
+                        memcpy(item.mip1RGBA.data() + dstRowPitch * row, mapped + rowPitch * row, dstRowPitch);
+
+                    m_device->unmapStagingTexture(item.stagingMip1);
+
+                    item.mip0RGBA.resize(size_t(dstW) * size_t(dstH) * 4);
+                    std::string srError;
+                    if (!m_superResolution->UpscaleRGBA8(
+                        item.mip1RGBA.data(), int(srcW), int(srcH),
+                        item.mip0RGBA.data(), int(dstW), int(dstH),
+                        nullptr,
+                        &srError))
+                    {
+                        log::warning("TensorRT SR failed for material '%s': %s", material.name.c_str(),
+                            srError.empty() ? "(no error)" : srError.c_str());
+                        AppendSrLogLine(std::string("SR inference FAILED material='") + material.name + "': " +
+                            (srError.empty() ? "(no error)" : srError));
+                        srOk = false;
+                        break;
+                    }
+                }
+
+                // Re-open command list for the remaining GPU work.
+                commandList->open();
+
+                if (srOk)
+                {
+                    // Dump SR-produced mip0 to ./output for inspection.
+                    {
+                        std::error_code ec;
+                        fs::path outDir = fs::current_path(ec) / "output";
+                        if (ec)
+                            outDir = fs::path("output");
+
+                        for (SrWorkItem& item : work)
+                        {
+                            const char* texName = item.task && item.task->name ? item.task->name : "tex";
+                            const std::string fileBase = SanitizeFilename(material.name) + "_" + SanitizeFilename(texName);
+                            const fs::path inPath = outDir / (fileBase + "_mip1_input.png");
+                            const fs::path outPath = outDir / (fileBase + "_mip0_sr.png");
+
+                            std::string dumpError;
+
+                            // Dump the exact mip1 buffer that goes into TensorRT.
+                            if (!WritePngRGBA8(inPath, item.mip1RGBA.data(), srcW, srcH, &dumpError))
+                                AppendSrLogLine(std::string("SR input dump FAILED: ") + inPath.string() + " : " + dumpError);
+                            else
+                                AppendSrLogLine(std::string("SR input dump OK: ") + inPath.string());
+
+                            dumpError.clear();
+                            if (WritePngRGBA8(outPath, item.mip0RGBA.data(), dstW, dstH, &dumpError))
+                                AppendSrLogLine(std::string("SR output dump OK: ") + outPath.string());
+                            else
+                                AppendSrLogLine(std::string("SR output dump FAILED: ") + outPath.string() + " : " + dumpError);
+                        }
+                    }
+
+                    // Upload SR result into mip0.
+                    for (SrWorkItem& item : work)
+                    {
+                        commandList->setTextureState(item.task->color,
+                            nvrhi::TextureSubresourceSet().setBaseMipLevel(0).setNumMipLevels(1),
+                            nvrhi::ResourceStates::CopyDest);
+                    }
+                    commandList->commitBarriers();
+
+                    const size_t rowPitch = size_t(dstW) * 4;
+                    for (SrWorkItem& item : work)
+                        commandList->writeTexture(item.task->color, 0, 0, item.mip0RGBA.data(), rowPitch, 0);
+
+                    successfulMipLevelMask |= 1u; // mip0 is now valid
+                }
+                else
+                {
+                    // Fallback: decode mip0 normally for all textures.
+                    // Ensure all textures are in UAV state (as expected by decompression).
+                    for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+                    {
+                        TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+                        commandList->setTextureState(transcodeTask.color, nvrhi::AllSubresources,
+                            nvrhi::ResourceStates::UnorderedAccess);
+                    }
+                    commandList->commitBarriers();
+
+                    ntc::MakeDecompressionComputePassParameters decompressionParams;
+                    decompressionParams.textureSetMetadata = textureSetMetadata;
+                    decompressionParams.mipLevel = 0;
+                    decompressionParams.firstOutputDescriptorIndex = 0;
+                    decompressionParams.firstLatentMipInTexture = g_firstLatentMipInTexture;
+                    decompressionParams.pOutputTextures = outputTextureDescs.data();
+                    decompressionParams.numOutputTextures = int(outputTextureDescs.size());
+                    decompressionParams.weightType = ntc::InferenceWeightType(material.weightType);
+                    ntc::ComputePassDesc decompressionPass;
+                    ntc::Status ntcStatus = m_ntcContext->MakeDecompressionComputePass(decompressionParams, &decompressionPass);
+                    if (ntcStatus == ntc::Status::Ok)
+                    {
+                        m_graphicsDecompressionPass->ExecuteComputePass(commandList, decompressionPass);
+                        successfulMipLevelMask |= 1u;
+                    }
+                    else
+                    {
+                        log::warning("Failed to make decompression pass for fallback mip0, code=%s: %s",
+                            ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     // Phase 3 - Compress all mips of the color textures into BCn, where necessary
 
     for (TextureTranscodeTask const& transcodeTask : material.transcodeMapping)
@@ -989,8 +1415,8 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
             if ((successfulMipLevelMask & (1 << mipLevel)) == 0)
                 continue; // This mip level was not decompressed successfully, skip BCn compression
 
-            int const mipWidth = std::max(textureSetDesc.width >> mipLevel, 1);
-            int const mipHeight = std::max(textureSetDesc.height >> mipLevel, 1);
+            int const mipWidth = std::max<int>(int(textureSetDesc.width >> mipLevel), 1);
+            int const mipHeight = std::max<int>(int(textureSetDesc.height >> mipLevel), 1);
 
             // Obtain the description of the BC compression pass from LibNTC.
             ntc::MakeBlockCompressionComputePassParameters compressionParams;
@@ -1196,10 +1622,10 @@ bool NtcMaterialLoader::PrepareMaterialForInferenceOnSample(ntc::IStream* ntcFil
         .setDebugName(material.name + " latents")
         .setDimension(nvrhi::TextureDimension::Texture2DArray)
         .setFormat(nvrhi::Format::BGRA4_UNORM)
-        .setWidth(std::max(latentTextureDescSrc.width >> g_firstLatentMipInTexture, 1))
-        .setHeight(std::max(latentTextureDescSrc.height >> g_firstLatentMipInTexture, 1))
+        .setWidth(std::max<uint32_t>(uint32_t(latentTextureDescSrc.width) >> g_firstLatentMipInTexture, 1u))
+        .setHeight(std::max<uint32_t>(uint32_t(latentTextureDescSrc.height) >> g_firstLatentMipInTexture, 1u))
         .setArraySize(latentTextureDescSrc.arraySize)
-        .setMipLevels(std::max(latentTextureDescSrc.mipLevels - g_firstLatentMipInTexture, 1))
+        .setMipLevels(uint32_t(std::max<int>(int(latentTextureDescSrc.mipLevels) - g_firstLatentMipInTexture, 1)))
         .setInitialState(nvrhi::ResourceStates::Common);
         // Note: no keepInitialState! See comments in FillTextureLoadingTasksForLatents(...) for more info.
         
