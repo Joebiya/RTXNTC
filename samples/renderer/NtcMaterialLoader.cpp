@@ -141,8 +141,23 @@ static const int g_firstLatentMipInTexture = 0;
 
 NtcMaterialLoader::~NtcMaterialLoader() = default;
 
-bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture)
+bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture,
+    bool enableSrTimings, bool enableSrDump)
 {
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    m_enableSrTimings = enableSrTimings;
+    m_enableSrDump = enableSrDump;
+    {
+        std::ostringstream oss;
+        oss << "SR options: timings=" << (m_enableSrTimings ? "on" : "off")
+            << " dump=" << (m_enableSrDump ? "on" : "off");
+        AppendSrLogLine(oss.str());
+    }
+#else
+    (void)enableSrTimings;
+    (void)enableSrDump;
+#endif
+
     ntc::ContextParameters contextParams;
     contextParams.cudaDevice = ntc::DisableCudaDevice;
     contextParams.graphicsApi = m_device->getGraphicsAPI() == nvrhi::GraphicsAPI::D3D12
@@ -1274,6 +1289,10 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
                 m_device->executeCommandList(commandList);
 
                 bool srOk = true;
+                double sumCopyInMs = 0.0;
+                double sumInferMs = 0.0;
+                double sumCopyOutMs = 0.0;
+                int timedCount = 0;
                 for (SrWorkItem& item : work)
                 {
                     size_t rowPitch = 0;
@@ -1298,10 +1317,11 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
 
                     item.mip0RGBA.resize(size_t(dstW) * size_t(dstH) * 4);
                     std::string srError;
+                    ntc::SrTimings srTimings;
                     if (!m_superResolution->UpscaleRGBA8(
                         item.mip1RGBA.data(), int(srcW), int(srcH),
                         item.mip0RGBA.data(), int(dstW), int(dstH),
-                        nullptr,
+                        m_enableSrTimings ? &srTimings : nullptr,
                         &srError))
                     {
                         log::warning("TensorRT SR failed for material '%s': %s", material.name.c_str(),
@@ -1311,6 +1331,23 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
                         srOk = false;
                         break;
                     }
+
+                    if (m_enableSrTimings)
+                    {
+                        sumCopyInMs += srTimings.copyInMs;
+                        sumInferMs += srTimings.inferMs;
+                        sumCopyOutMs += srTimings.copyOutMs;
+                        ++timedCount;
+
+                        const char* texName = item.task && item.task->name ? item.task->name : "tex";
+                        std::ostringstream oss;
+                        oss << "SR timings material='" << material.name << "' tex='" << texName << "' "
+                            << "copyInMs=" << std::fixed << std::setprecision(3) << srTimings.copyInMs
+                            << " inferMs=" << srTimings.inferMs
+                            << " copyOutMs=" << srTimings.copyOutMs
+                            << " (src=" << srcW << "x" << srcH << " dst=" << dstW << "x" << dstH << ")";
+                        AppendSrLogLine(oss.str());
+                    }
                 }
 
                 // Re-open command list for the remaining GPU work.
@@ -1318,7 +1355,21 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
 
                 if (srOk)
                 {
-                    // Dump SR-produced mip0 to ./output for inspection.
+                    if (m_enableSrTimings && timedCount > 0)
+                    {
+                        std::ostringstream oss;
+                        oss << "SR timings summary material='" << material.name << "' count=" << timedCount
+                            << " totalInferMs=" << std::fixed << std::setprecision(3) << sumInferMs
+                            << " avgInferMs=" << (sumInferMs / timedCount)
+                            << " totalCopyInMs=" << sumCopyInMs
+                            << " totalCopyOutMs=" << sumCopyOutMs;
+                        AppendSrLogLine(oss.str());
+                        log::info("[SR] material='%s' infer avg %.3f ms (n=%d)", material.name.c_str(),
+                            float(sumInferMs / timedCount), timedCount);
+                    }
+
+                    // Dump SR-produced images to ./output for inspection (optional).
+                    if (m_enableSrDump)
                     {
                         std::error_code ec;
                         fs::path outDir = fs::current_path(ec) / "output";
@@ -1334,7 +1385,6 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
 
                             std::string dumpError;
 
-                            // Dump the exact mip1 buffer that goes into TensorRT.
                             if (!WritePngRGBA8(inPath, item.mip1RGBA.data(), srcW, srcH, &dumpError))
                                 AppendSrLogLine(std::string("SR input dump FAILED: ") + inPath.string() + " : " + dumpError);
                             else

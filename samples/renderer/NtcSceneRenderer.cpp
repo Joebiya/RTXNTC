@@ -11,6 +11,13 @@
  */
 
 
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#endif
+
 #include <donut/render/DrawStrategy.h>
 #include <donut/render/DepthPass.h>
 #include <donut/render/SkyPass.h>
@@ -70,6 +77,11 @@ struct
     bool enableGpuDeflate = false;
     bool enableDLSS = true;
     int adapterIndex = -1;
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    bool srTimings = false;
+    bool srDump = true;
+#endif
 } g_options;
 
 bool ProcessCommandLine(int argc, const char** argv)
@@ -91,6 +103,10 @@ bool ProcessCommandLine(int argc, const char** argv)
         OPT_BOOLEAN(0, "coopVec", &g_options.enableCoopVec, "Enable CoopVec extensions (default on, use --no-coopVec)"),
         OPT_BOOLEAN(0, "gpuGDeflate", &g_options.enableGpuDeflate, "Enable GPU-based GDeflate decompression"),
         OPT_BOOLEAN(0, "dlss", &g_options.enableDLSS, "Enable DLSS (default on, use --no-dlss)"),
+    #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        OPT_BOOLEAN(0, "srTimings", &g_options.srTimings, "Log TensorRT SR timings (default off)"),
+        OPT_BOOLEAN(0, "srDump", &g_options.srDump, "Dump SR input/output PNGs to ./output (default on, use --no-srDump)"),
+    #endif
         OPT_INTEGER(0, "adapter", &g_options.adapterIndex, "Index of the graphics adapter to use (use ntc-cli.exe --dx12|vk --listAdapters to find out)"),
         OPT_STRING(0, "materialDir", &g_options.materialDir, "Subdirectory near the scene file where NTC materials are located"),
         OPT_END()
@@ -527,8 +543,13 @@ public:
     
     bool Init()
     {
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
+            m_commonPasses->m_BlackTexture, g_options.srTimings, g_options.srDump))
+#else
         if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
             m_commonPasses->m_BlackTexture))
+#endif
             return false;
 
         if (!ImGui_Renderer::Init(m_shaderFactory))
@@ -875,7 +896,7 @@ public:
                         pTexUpdate->tileIndices.push_back(reqTile.tileIndex);
                     };
 
-                uint32_t countThisFrame = std::min((uint32_t)m_requestedTiles.size(), numTilesMax);
+                uint32_t countThisFrame = std::min<uint32_t>(uint32_t(m_requestedTiles.size()), numTilesMax);
                 for (uint32_t i = 0; i < countThisFrame; i++)
                 {
                     scheduleTileToMap(m_requestedTiles.front());
@@ -946,7 +967,8 @@ public:
 
             for (size_t i = 0; i < tiles.size(); i += TRANSCODE_BATCH_SIZE)
             {
-                auto batch = std::vector<TranscodeTileInfo>(tiles.begin() + i, tiles.begin() + std::min(i + TRANSCODE_BATCH_SIZE, tiles.size()));
+                const size_t end = std::min<size_t>(i + size_t(TRANSCODE_BATCH_SIZE), tiles.size());
+                auto batch = std::vector<TranscodeTileInfo>(tiles.begin() + i, tiles.begin() + end);
                 m_materialLoader->TranscodeTiles(batch, m_commandList, g_options.blockCompression);
             }
 

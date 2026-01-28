@@ -69,7 +69,8 @@ public:
 
     ~NtcMaterialLoader();
     
-    bool Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture);
+    bool Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture,
+        bool enableSrTimings = false, bool enableSrDump = true);
 
     bool IsCooperativeVectorSupported() const { return m_coopVec; }
 
@@ -111,6 +112,9 @@ private:
     // Optional super-resolution module used for load-mode texture transcoding.
     std::unique_ptr<ntc::SuperResolutionTRT> m_superResolution;
 #endif
+
+    bool m_enableSrTimings = false;
+    bool m_enableSrDump = true;
 
     bool TranscodeMaterial(ntc::IContext* context, ntc::IStream* ntcFile,
         ntc::ITextureSetMetadata* textureSetMetadata, NtcMaterial& material, nvrhi::ICommandList* commandList,
