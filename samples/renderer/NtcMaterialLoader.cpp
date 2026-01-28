@@ -142,18 +142,22 @@ static const int g_firstLatentMipInTexture = 0;
 NtcMaterialLoader::~NtcMaterialLoader() = default;
 
 bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture,
-    bool enableSrTimings, bool enableSrDump)
+    bool enableTensorRtSr, const char* srEnginePath, bool enableSrTimings, bool enableSrDump)
 {
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    m_enableTensorRtSr = enableTensorRtSr;
     m_enableSrTimings = enableSrTimings;
     m_enableSrDump = enableSrDump;
     {
         std::ostringstream oss;
+        oss << "SR enable=" << (m_enableTensorRtSr ? "on" : "off") << " ";
         oss << "SR options: timings=" << (m_enableSrTimings ? "on" : "off")
             << " dump=" << (m_enableSrDump ? "on" : "off");
         AppendSrLogLine(oss.str());
     }
 #else
+    (void)enableTensorRtSr;
+    (void)srEnginePath;
     (void)enableSrTimings;
     (void)enableSrDump;
 #endif
@@ -287,18 +291,29 @@ bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool deb
     m_texTileBlocksRGBAOffset = 3 * g_maxTileStagingTextures * TRANSCODE_BATCH_SIZE;
 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-    // Optional: enable TensorRT SR by setting an engine path through environment variable.
-    // Example (PowerShell):
-    //   $env:NTC_SR_ENGINE = 'C:\\path\\to\\model.engine'
+    // Optional: enable TensorRT SR by providing an engine path.
+    // Preferred: command-line flag (--srEngine <path>) passed in as srEnginePath.
+    // Fallback: environment variable NTC_SR_ENGINE.
     // The integration point is load-mode transcoding in TranscodeMaterial.
-    if (!m_superResolution)
-        m_superResolution = std::make_unique<ntc::SuperResolutionTRT>();
-
-    const char* enginePathEnv = std::getenv("NTC_SR_ENGINE");
-    if (enginePathEnv && enginePathEnv[0])
+    if (!m_enableTensorRtSr)
     {
-        AppendSrLogLine(std::string("SR init requested. NTC_SR_ENGINE=") + enginePathEnv);
-        std::wstring enginePathW;
+        if (m_superResolution)
+            m_superResolution->Shutdown();
+        m_superResolution.reset();
+        AppendSrLogLine("SR disabled by option (enableTensorRtSr=false). Skipping init.");
+    }
+    else
+    {
+        if (!m_superResolution)
+            m_superResolution = std::make_unique<ntc::SuperResolutionTRT>();
+
+        const char* enginePath = (srEnginePath && srEnginePath[0]) ? srEnginePath : std::getenv("NTC_SR_ENGINE");
+        const char* enginePathSource = (srEnginePath && srEnginePath[0]) ? "cmdline" : "env";
+        if (enginePath && enginePath[0])
+        {
+            AppendSrLogLine(std::string("SR init requested (") + enginePathSource + "). engine=" + enginePath);
+
+            std::wstring enginePathW;
 #if defined(_WIN32)
         // Try UTF-8 first, then fall back to ACP.
         auto toWide = [](const char* s, UINT cp) -> std::wstring {
@@ -312,26 +327,32 @@ bool NtcMaterialLoader::Init(bool enableCoopVec, bool enableGpuDeflate, bool deb
                 out.pop_back();
             return out;
         };
-        enginePathW = toWide(enginePathEnv, CP_UTF8);
-        if (enginePathW.empty())
-            enginePathW = toWide(enginePathEnv, CP_ACP);
+            enginePathW = toWide(enginePath, CP_UTF8);
+            if (enginePathW.empty())
+                enginePathW = toWide(enginePath, CP_ACP);
 #else
-        enginePathW = std::wstring(enginePathEnv, enginePathEnv + std::strlen(enginePathEnv));
+            enginePathW = std::wstring(enginePath, enginePath + std::strlen(enginePath));
 #endif
 
-        std::string srError;
-        if (!m_superResolution->Initialize(enginePathW, &srError))
-        {
-            log::warning("TensorRT SR disabled: failed to initialize engine '%s': %s", enginePathEnv,
-                srError.empty() ? "(no error)" : srError.c_str());
-            AppendSrLogLine(std::string("SR init FAILED: ") + (srError.empty() ? "(no error)" : srError));
-            m_superResolution->Shutdown();
+            std::string srError;
+            if (!m_superResolution->Initialize(enginePathW, &srError))
+            {
+                log::warning("TensorRT SR disabled: failed to initialize engine '%s': %s", enginePath,
+                    srError.empty() ? "(no error)" : srError.c_str());
+                AppendSrLogLine(std::string("SR init FAILED: ") + (srError.empty() ? "(no error)" : srError));
+                m_superResolution->Shutdown();
+            }
+            else
+            {
+                log::info("TensorRT SR enabled (engine='%s').", enginePath);
+                AppendSrLogLine(std::string("SR init OK. input=") + m_superResolution->GetInputTensorName() +
+                    " output=" + m_superResolution->GetOutputTensorName());
+            }
         }
         else
         {
-            log::info("TensorRT SR enabled (engine='%s').", enginePathEnv);
-            AppendSrLogLine(std::string("SR init OK. input=") + m_superResolution->GetInputTensorName() +
-                " output=" + m_superResolution->GetOutputTensorName());
+            AppendSrLogLine("SR engine not set (--srEngine not provided and NTC_SR_ENGINE empty). SR remains disabled.");
+            m_superResolution->Shutdown();
         }
     }
 #endif
@@ -969,8 +990,20 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
     ntc::TextureSetDesc const& textureSetDesc = textureSetMetadata->GetDesc();
 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-    const bool srAvailable = (m_superResolution && m_superResolution->IsInitialized());
+    const bool srAvailable = (m_enableTensorRtSr && m_superResolution && m_superResolution->IsInitialized());
     const bool srPotentiallyUseful = srAvailable && textureSetDesc.mips > 1;
+
+    // Only SR textures in a reasonable resolution window.
+    // We gate on the mip1 dimensions (SR operates on mip1 -> mip0).
+    // This effectively targets mip0 sizes of roughly [512..2048] (assuming power-of-two textures).
+    constexpr uint32_t kSrMinMip1Dim = 256;
+    constexpr uint32_t kSrMaxMip1Dim = 1024;
+    const uint32_t srMip1W = (textureSetDesc.width > 1u) ? (uint32_t(textureSetDesc.width) >> 1) : 1u;
+    const uint32_t srMip1H = (textureSetDesc.height > 1u) ? (uint32_t(textureSetDesc.height) >> 1) : 1u;
+    const bool srSizeEligible =
+        srPotentiallyUseful &&
+        srMip1W >= kSrMinMip1Dim && srMip1H >= kSrMinMip1Dim &&
+        srMip1W <= kSrMaxMip1Dim && srMip1H <= kSrMaxMip1Dim;
 
     if (srAvailable)
     {
@@ -978,6 +1011,16 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
         oss << "SR available for material '" << material.name << "' (texSet "
             << textureSetDesc.width << "x" << textureSetDesc.height << ", mips=" << textureSetDesc.mips << ")";
         AppendSrLogLine(oss.str());
+
+        if (srPotentiallyUseful && !srSizeEligible)
+        {
+            std::ostringstream oss2;
+            oss2 << "SR skipped due to texture size for material '" << material.name << "' (texSet "
+                 << textureSetDesc.width << "x" << textureSetDesc.height
+                 << ", mip1=" << srMip1W << "x" << srMip1H << ", allowedMip1 "
+                 << kSrMinMip1Dim << ".." << kSrMaxMip1Dim << ")";
+            AppendSrLogLine(oss2.str());
+        }
     }
 
     std::vector<bool> srEligible;
@@ -1090,9 +1133,9 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
         material.*transcodeTask.pMaterialTexture = loadedTexture;
 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        // First integration: apply SR only to textures that have at least 3 channels.
-        // (Avoids ORM-like 2-channel textures; normals etc. may still be included if 3ch.)
-        if (srPotentiallyUseful && transcodeTask.numChannels >= 3)
+        // Apply SR to all decoded mip1 color textures that are stored as RGBA8.
+        // Note: 1-channel textures are stored as R8 and currently require a different readback/expand path.
+        if (srSizeEligible && transcodeTask.numChannels != 1)
             srEligible[size_t(textureIndex)] = true;
 #endif
     }
@@ -1149,7 +1192,7 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
         int numOutputDescs = int(outputTextureDescs.size());
 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        if (mipLevel == 0 && srPotentiallyUseful)
+        if (mipLevel == 0 && srSizeEligible)
         {
             outputTextureDescsMip0.reserve(outputTextureDescs.size());
             for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
@@ -1199,7 +1242,7 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
     // SR step (load mode): read back mip1, run SR, write mip0.
     // Note: this uses CPU staging for simplicity.
-    if (srPotentiallyUseful)
+    if (srSizeEligible)
     {
         bool anySrTargets = false;
         for (bool b : srEligible)
@@ -1339,6 +1382,11 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
                         sumCopyOutMs += srTimings.copyOutMs;
                         ++timedCount;
 
+                        m_srGlobalTimings.imageCount += 1;
+                        m_srGlobalTimings.totalCopyInMs += srTimings.copyInMs;
+                        m_srGlobalTimings.totalInferMs += srTimings.inferMs;
+                        m_srGlobalTimings.totalCopyOutMs += srTimings.copyOutMs;
+
                         const char* texName = item.task && item.task->name ? item.task->name : "tex";
                         std::ostringstream oss;
                         oss << "SR timings material='" << material.name << "' tex='" << texName << "' "
@@ -1364,6 +1412,13 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
                             << " totalCopyInMs=" << sumCopyInMs
                             << " totalCopyOutMs=" << sumCopyOutMs;
                         AppendSrLogLine(oss.str());
+
+                        std::ostringstream ossGlobal;
+                        ossGlobal << "SR timings GLOBAL images=" << m_srGlobalTimings.imageCount
+                            << " totalInferMs=" << std::fixed << std::setprecision(3) << m_srGlobalTimings.totalInferMs
+                            << " avgInferMs=" << m_srGlobalTimings.GetAvgInferMs();
+                        AppendSrLogLine(ossGlobal.str());
+
                         log::info("[SR] material='%s' infer avg %.3f ms (n=%d)", material.name.c_str(),
                             float(sumInferMs / timedCount), timedCount);
                     }

@@ -79,7 +79,9 @@ struct
     int adapterIndex = -1;
 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-    bool srTimings = false;
+    bool srEnable = true;
+    const char* srEngine = nullptr;
+    bool srTimings = true;
     bool srDump = true;
 #endif
 } g_options;
@@ -104,7 +106,9 @@ bool ProcessCommandLine(int argc, const char** argv)
         OPT_BOOLEAN(0, "gpuGDeflate", &g_options.enableGpuDeflate, "Enable GPU-based GDeflate decompression"),
         OPT_BOOLEAN(0, "dlss", &g_options.enableDLSS, "Enable DLSS (default on, use --no-dlss)"),
     #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        OPT_BOOLEAN(0, "srTimings", &g_options.srTimings, "Log TensorRT SR timings (default off)"),
+        OPT_BOOLEAN(0, "sr", &g_options.srEnable, "Enable TensorRT SR in load mode (default on, use --no-sr)"),
+        OPT_STRING(0, "srEngine", &g_options.srEngine, "Path to TensorRT SR engine (.engine). Overrides NTC_SR_ENGINE."),
+        OPT_BOOLEAN(0, "srTimings", &g_options.srTimings, "Log TensorRT SR timings (default on, use --no-srTimings)"),
         OPT_BOOLEAN(0, "srDump", &g_options.srDump, "Dump SR input/output PNGs to ./output (default on, use --no-srDump)"),
     #endif
         OPT_INTEGER(0, "adapter", &g_options.adapterIndex, "Index of the graphics adapter to use (use ntc-cli.exe --dx12|vk --listAdapters to find out)"),
@@ -303,11 +307,57 @@ private:
     bool m_enableStochasticFeedback = true;
     float m_feedbackThreshold = 0.005f;
 
+    bool m_reloadScenePending = false;
+    bool m_reloadSceneRequested = false;
+
     size_t m_ntcTextureMemorySize = 0;
     size_t m_transcodedTextureMemorySize = 0;
     size_t m_referenceTextureMemorySize = 0;
 
     Profiler m_profiler;
+
+    bool ReloadSceneFromDisk()
+    {
+        m_bindingCache->Clear();
+
+        m_scene.reset();
+        m_textureCache.reset();
+
+        m_loadedTexturesByFeedback.clear();
+        m_materialsByFeedback.clear();
+        {
+            std::queue<RequestedTile> empty;
+            std::swap(m_requestedTiles, empty);
+        }
+        m_feedbackCameraCutFrames = 0;
+
+        auto nativeFS = std::make_shared<vfs::NativeFileSystem>();
+
+        if (g_options.referenceMaterials)
+            m_textureCache = std::make_shared<engine::TextureCache>(GetDevice(), nativeFS, nullptr);
+        else
+            m_textureCache = std::make_shared<DummyTextureCache>(GetDevice(), nativeFS, nullptr);
+
+        m_materialLoader = std::make_unique<NtcMaterialLoader>(GetDevice());
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
+            m_commonPasses->m_BlackTexture, g_options.srEnable, g_options.srEngine, g_options.srTimings, g_options.srDump))
+            return false;
+#else
+        if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
+            m_commonPasses->m_BlackTexture))
+            return false;
+#endif
+
+        if (!LoadScene(nativeFS, g_options.scenePath))
+            return false;
+
+        AddDirectionalLight();
+        SetDefaultCamera();
+        m_previousFrameValid = false;
+        return true;
+    }
 
 public:
     NtcSceneRenderer(app::DeviceManager *deviceManager)
@@ -545,7 +595,7 @@ public:
     {
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
         if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
-            m_commonPasses->m_BlackTexture, g_options.srTimings, g_options.srDump))
+            m_commonPasses->m_BlackTexture, g_options.srEnable, g_options.srEngine, g_options.srTimings, g_options.srDump))
 #else
         if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
             m_commonPasses->m_BlackTexture))
@@ -703,6 +753,13 @@ public:
 
     void Animate(float fElapsedTimeSeconds) override
     {
+        if (m_reloadSceneRequested)
+        {
+            m_reloadSceneRequested = false;
+            if (!ReloadSceneFromDisk())
+                log::error("Failed to reload scene.");
+        }
+
         ImGui_Renderer::Animate(fElapsedTimeSeconds);
         m_camera.Animate(fElapsedTimeSeconds);
 
@@ -1240,6 +1297,42 @@ public:
                 if (m_ntcMode == NtcMode::InferenceOnSample && !g_options.inferenceOnSample)
                     m_ntcMode = NtcMode::InferenceOnLoad;
             }
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+            if (!g_options.referenceMaterials)
+            {
+                ImGui::Separator();
+                ImGui::TextUnformatted("TensorRT Super-Resolution (Load Mode):");
+                ImGui::BeginDisabled(!g_options.inferenceOnLoad);
+
+                bool srEnable = g_options.srEnable;
+                if (ImGui::Checkbox("Enable SR (mip1 -> SR -> mip0)", &srEnable))
+                {
+                    g_options.srEnable = srEnable;
+                    m_reloadScenePending = true;
+                }
+
+                ImGui::EndDisabled();
+
+                if (m_materialLoader)
+                {
+                    const auto sr = m_materialLoader->GetSrGlobalTimings();
+                    ImGui::Text("SR images: %llu", (unsigned long long)sr.imageCount);
+                    ImGui::Text("SR infer total: %.3f ms", sr.totalInferMs);
+                    ImGui::Text("SR infer avg: %.3f ms", sr.GetAvgInferMs());
+                }
+
+                if (m_reloadScenePending)
+                {
+                    ImGui::TextUnformatted("SR settings changed - reload required.");
+                    if (ImGui::Button("Reload Scene"))
+                    {
+                        m_reloadSceneRequested = true;
+                        m_reloadScenePending = false;
+                    }
+                }
+            }
+#endif
 
             bool effectiveUseSTF = (m_ntcMode == NtcMode::InferenceOnSample) ? true : m_useSTF;
             ImGui::BeginDisabled(m_ntcMode == NtcMode::InferenceOnSample);

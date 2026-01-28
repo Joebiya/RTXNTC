@@ -70,7 +70,7 @@ public:
     ~NtcMaterialLoader();
     
     bool Init(bool enableCoopVec, bool enableGpuDeflate, bool debug, nvrhi::ITexture* dummyTexture,
-        bool enableSrTimings = false, bool enableSrDump = true);
+        bool enableTensorRtSr = true, const char* srEnginePath = nullptr, bool enableSrTimings = true, bool enableSrDump = true);
 
     bool IsCooperativeVectorSupported() const { return m_coopVec; }
 
@@ -82,6 +82,25 @@ public:
         bool enableBlockCompression);
 
     WeightTypeHistogram const& GetWeightTypeHistogram() const { return m_weightTypeHistogram; }
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    struct SrGlobalTimings
+    {
+        uint64_t imageCount = 0;
+        double totalCopyInMs = 0.0;
+        double totalInferMs = 0.0;
+        double totalCopyOutMs = 0.0;
+
+        double GetAvgInferMs() const { return imageCount ? (totalInferMs / double(imageCount)) : 0.0; }
+    };
+
+    SrGlobalTimings GetSrGlobalTimings() const { return m_srGlobalTimings; }
+    bool IsTensorRtSrEnabled() const { return m_enableTensorRtSr; }
+    bool IsTensorRtSrInitialized() const
+    {
+        return m_enableTensorRtSr && m_superResolution && m_superResolution->IsInitialized();
+    }
+#endif
 
 private:
     nvrhi::DeviceHandle m_device;
@@ -113,8 +132,13 @@ private:
     std::unique_ptr<ntc::SuperResolutionTRT> m_superResolution;
 #endif
 
+    bool m_enableTensorRtSr = true;
     bool m_enableSrTimings = false;
     bool m_enableSrDump = true;
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    SrGlobalTimings m_srGlobalTimings;
+#endif
 
     bool TranscodeMaterial(ntc::IContext* context, ntc::IStream* ntcFile,
         ntc::ITextureSetMetadata* textureSetMetadata, NtcMaterial& material, nvrhi::ICommandList* commandList,
