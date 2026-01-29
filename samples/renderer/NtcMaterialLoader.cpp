@@ -699,10 +699,9 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
     }
 
     // Indices which map every tile/textureIndex into the list of temporary textures
-    std::vector<uint32_t> colorTextureIndices;
-    std::vector<uint32_t> blockTextureIndices;
-
-    std::array<bool, TRANSCODE_BATCH_SIZE> compressThisTexture;
+    std::vector<std::vector<uint32_t>> colorTextureIndicesPerTile(tiles.size());
+    std::vector<std::vector<uint32_t>> blockTextureIndicesPerTile(tiles.size());
+    std::vector<std::vector<bool>> compressThisTextureFlags(tiles.size());
 
     commandList->beginMarker("Transcode Tiles: NTC Decompression");
 
@@ -718,6 +717,10 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
         // TODO: Does this this need to be handled without faulting?
         assert(material.transcodeMapping.empty() == false);
 
+        colorTextureIndicesPerTile[tileIndex].resize(textureCount);
+        blockTextureIndicesPerTile[tileIndex].resize(textureCount, uint32_t(-1));
+        compressThisTextureFlags[tileIndex].resize(textureCount, false);
+
         for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
         {
             const TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
@@ -726,11 +729,11 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
 
             // Select the color texture
             uint32_t colorTextureIndex = isSingleChannel ? texTileColorR8Index++ : texTileColorRGBAIndex++;
-            colorTextureIndices.push_back(colorTextureIndex);
+            colorTextureIndicesPerTile[tileIndex][textureIndex] = colorTextureIndex;
 
-            compressThisTexture[tileIndex] = transcodeTask.bcFormat != ntc::BlockCompressedFormat::None
-                && enableBlockCompression;
-            if (compressThisTexture[tileIndex])
+            compressThisTextureFlags[tileIndex][textureIndex] =
+                (transcodeTask.bcFormat != ntc::BlockCompressedFormat::None) && enableBlockCompression;
+            if (compressThisTextureFlags[tileIndex][textureIndex])
             {
                 // Select the block texture
                 bool const isSmallBlock =
@@ -738,7 +741,7 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
                     (transcodeTask.bcFormat == ntc::BlockCompressedFormat::BC4);
 
                 uint32_t blockTextureIndex = isSmallBlock ? texTileBlocksRGIndex++ : texTileBlocksRGBAIndex++;
-                blockTextureIndices.push_back(blockTextureIndex);
+                blockTextureIndicesPerTile[tileIndex][textureIndex] = blockTextureIndex;
 
                 // Disable automatic UAV barriers for the block texture
                 commandList->setEnableUavBarriersForTexture(m_texTranscodeTiles[blockTextureIndex], false);
@@ -754,17 +757,38 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
 
     // Phase 2 - Run NTC decompression
 
-    static_assert(TRANSCODE_BATCH_SIZE <= 32, "successfulTilesMask assumes no more than 32 tiles per batch");
-    uint32_t successfulTilesMask = 0;
+    std::vector<bool> tileNonSrDecompressOk(tiles.size(), false);
+    std::vector<bool> tileSrDecompressOk(tiles.size(), false);
 
+    auto isSrTexture = [&](size_t tileIndex, int textureIndex, const nvfeedback::FeedbackTextureTileInfo& tileInfo)
+    {
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-    // 用于跟踪每个 tile 是否需要 SR 处理（即是否解压的是 mip1 而非 mip0）
-    std::array<bool, TRANSCODE_BATCH_SIZE> srProcessedTile;
-    srProcessedTile.fill(false);
+        return anySrRequired && tileInfo.mip == 0 && !srTileTextureFlags[tileIndex].empty() &&
+            srTileTextureFlags[tileIndex][textureIndex];
+#else
+        (void)tileIndex; (void)textureIndex; (void)tileInfo;
+        return false;
 #endif
+    };
 
-    uint32_t colorTextureIndex = 0;
-    uint32_t blockTextureIndex = 0;
+    auto getMip1RectFromMip0Tile = [](const nvfeedback::FeedbackTextureTileInfo& tileInfo,
+        uint32_t& mip1X, uint32_t& mip1Y, uint32_t& mip1W, uint32_t& mip1H)
+    {
+        const uint32_t mip0X = tileInfo.xInTexels;
+        const uint32_t mip0Y = tileInfo.yInTexels;
+        const uint32_t mip0W = tileInfo.widthInTexels;
+        const uint32_t mip0H = tileInfo.heightInTexels;
+
+        mip1X = mip0X >> 1;
+        mip1Y = mip0Y >> 1;
+
+        const uint32_t mip1XEnd = (mip0X + mip0W + 1) >> 1; // ceil((x+w)/2)
+        const uint32_t mip1YEnd = (mip0Y + mip0H + 1) >> 1;
+
+        mip1W = std::max(1u, mip1XEnd - mip1X);
+        mip1H = std::max(1u, mip1YEnd - mip1Y);
+    };
+
     for (size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex)
     {
         const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
@@ -776,51 +800,6 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
         int textureCount = int(material.transcodeMapping.size());
         assert(textureCount <= g_maxTileStagingTextures); // Maximum number of textures supported
 
-#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        // 检查此 tile 是否有任何纹理需要 SR
-        bool thisTileNeedsSr = false;
-        if (anySrRequired && tileInfo.mip == 0 && !srTileTextureFlags[tileIndex].empty())
-        {
-            for (size_t texIdx = 0; texIdx < srTileTextureFlags[tileIndex].size(); ++texIdx)
-            {
-                if (srTileTextureFlags[tileIndex][texIdx])
-                {
-                    thisTileNeedsSr = true;
-                    break;
-                }
-            }
-        }
-        srProcessedTile[tileIndex] = thisTileNeedsSr;
-
-        // 对于需要 SR 的 mip0 tile，我们解压 mip1 对应区域
-        // mip1 的坐标是 mip0 坐标的一半
-        uint32_t actualMip = tileInfo.mip;
-        uint32_t actualX = tileInfo.xInTexels;
-        uint32_t actualY = tileInfo.yInTexels;
-        uint32_t actualW = tileInfo.widthInTexels;
-        uint32_t actualH = tileInfo.heightInTexels;
-
-        if (thisTileNeedsSr)
-        {
-            actualMip = 1;  // 解压 mip1
-            actualX = tileInfo.xInTexels >> 1;
-            actualY = tileInfo.yInTexels >> 1;
-            actualW = std::max(1u, tileInfo.widthInTexels >> 1);
-            actualH = std::max(1u, tileInfo.heightInTexels >> 1);
-
-            AppendSrLogLine("SR feedback: decompressing mip1 region (" + std::to_string(actualX) + "," +
-                std::to_string(actualY) + ") " + std::to_string(actualW) + "x" + std::to_string(actualH) +
-                " for mip0 tile (" + std::to_string(tileInfo.xInTexels) + "," + std::to_string(tileInfo.yInTexels) +
-                ") material '" + material.name + "'");
-        }
-
-        const uint32_t mipWidth = std::max<uint32_t>(1u, uint32_t(textureSetDesc.width) >> actualMip);
-        const uint32_t mipHeight = std::max<uint32_t>(1u, uint32_t(textureSetDesc.height) >> actualMip);
-#else
-        const uint32_t mipWidth = std::max<uint32_t>(1u, uint32_t(textureSetDesc.width) >> tileInfo.mip);
-        const uint32_t mipHeight = std::max<uint32_t>(1u, uint32_t(textureSetDesc.height) >> tileInfo.mip);
-#endif
-
         // Make sure that the latent and weight buffers have already been created
         assert(material.ntcLatentsTexture);
         assert(material.ntcWeightsBuffer);
@@ -828,61 +807,146 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
         m_graphicsDecompressionPass->SetLatentTexture(material.ntcLatentsTexture);
         m_graphicsDecompressionPass->SetWeightBuffer(material.ntcWeightsBuffer);
 
-        ntc::Rect rectDecompress;
-#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        rectDecompress.left = thisTileNeedsSr ? actualX : tileInfo.xInTexels;
-        rectDecompress.top = thisTileNeedsSr ? actualY : tileInfo.yInTexels;
-        rectDecompress.width = std::min(thisTileNeedsSr ? actualW : tileInfo.widthInTexels, mipWidth);
-        rectDecompress.height = std::min(thisTileNeedsSr ? actualH : tileInfo.heightInTexels, mipHeight);
-#else
-        rectDecompress.left = tileInfo.xInTexels;
-        rectDecompress.top = tileInfo.yInTexels;
-        rectDecompress.width = std::min(tileInfo.widthInTexels, mipWidth); // Tiles can be block sizes of 4x4 while the mip could be smaller
-        rectDecompress.height = std::min(tileInfo.heightInTexels, mipHeight);
-#endif
-
-        ntc::Point offsetDecompress;
-        offsetDecompress.x = 0;
-        offsetDecompress.y = 0;
-        
-        std::array<ntc::OutputTextureDesc, g_maxTileStagingTextures> outputTextureDescs;
+        bool tileHasSrOutputs = false;
+        bool tileHasNonSrOutputs = false;
         for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
         {
-            const TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
-            ntc::OutputTextureDesc& outputDesc = outputTextureDescs[textureIndex];
-            outputDesc.firstChannel = transcodeTask.firstChannel;
-            outputDesc.numChannels = transcodeTask.numChannels;
-            outputDesc.descriptorIndex = colorTextureIndices[colorTextureIndex++];
-            outputDesc.rgbColorSpace = transcodeTask.sRGB ? ntc::ColorSpace::sRGB : ntc::ColorSpace::Linear;
-            outputDesc.ditherScale = 1.f / 255.f;
+            if (isSrTexture(tileIndex, textureIndex, tileInfo))
+                tileHasSrOutputs = true;
+            else
+                tileHasNonSrOutputs = true;
         }
 
-        ntc::MakeDecompressionComputePassParameters decompressionParams;
-        decompressionParams.textureSetMetadata = textureSetMetadata;
-#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        decompressionParams.mipLevel = thisTileNeedsSr ? actualMip : tileInfo.mip;
-#else
-        decompressionParams.mipLevel = tileInfo.mip;
-#endif
-        decompressionParams.firstOutputDescriptorIndex = 0;
-        decompressionParams.firstLatentMipInTexture = g_firstLatentMipInTexture;
-        decompressionParams.pOutputTextures = outputTextureDescs.data();
-        decompressionParams.numOutputTextures = textureCount;
-        decompressionParams.weightType = ntc::InferenceWeightType(material.weightType);
-        decompressionParams.pSrcRect = &rectDecompress;
-        decompressionParams.pDstOffset = &offsetDecompress;
-        ntc::ComputePassDesc decompressionPass;
-        ntc::Status ntcStatus = m_ntcContext->MakeDecompressionComputePass(decompressionParams, &decompressionPass);
-        if (ntcStatus != ntc::Status::Ok)
+        // Pass A: non-SR textures at mip0 (or the requested mip)
+        if (tileHasNonSrOutputs)
         {
-            log::warning("Failed to make a decompression pass for material '%s' mip %d, error code = %s: %s",
-                material.name.c_str(), tileInfo.mip, ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
-            continue;
+            const uint32_t mipWidth = std::max<uint32_t>(1u, uint32_t(textureSetDesc.width) >> tileInfo.mip);
+            const uint32_t mipHeight = std::max<uint32_t>(1u, uint32_t(textureSetDesc.height) >> tileInfo.mip);
+
+            ntc::Rect rectDecompress;
+            rectDecompress.left = tileInfo.xInTexels;
+            rectDecompress.top = tileInfo.yInTexels;
+            rectDecompress.width = std::min(tileInfo.widthInTexels, mipWidth);
+            rectDecompress.height = std::min(tileInfo.heightInTexels, mipHeight);
+
+            ntc::Point offsetDecompress;
+            offsetDecompress.x = 0;
+            offsetDecompress.y = 0;
+
+            std::array<ntc::OutputTextureDesc, g_maxTileStagingTextures> outputTextureDescs;
+            int outputCount = 0;
+            for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+            {
+                if (isSrTexture(tileIndex, textureIndex, tileInfo))
+                    continue;
+
+                const TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+                ntc::OutputTextureDesc& outputDesc = outputTextureDescs[outputCount++];
+                outputDesc.firstChannel = transcodeTask.firstChannel;
+                outputDesc.numChannels = transcodeTask.numChannels;
+                outputDesc.descriptorIndex = colorTextureIndicesPerTile[tileIndex][textureIndex];
+                outputDesc.rgbColorSpace = transcodeTask.sRGB ? ntc::ColorSpace::sRGB : ntc::ColorSpace::Linear;
+                outputDesc.ditherScale = 1.f / 255.f;
+            }
+
+            if (outputCount > 0)
+            {
+                ntc::MakeDecompressionComputePassParameters decompressionParams;
+                decompressionParams.textureSetMetadata = textureSetMetadata;
+                decompressionParams.mipLevel = tileInfo.mip;
+                decompressionParams.firstOutputDescriptorIndex = 0;
+                decompressionParams.firstLatentMipInTexture = g_firstLatentMipInTexture;
+                decompressionParams.pOutputTextures = outputTextureDescs.data();
+                decompressionParams.numOutputTextures = outputCount;
+                decompressionParams.weightType = ntc::InferenceWeightType(material.weightType);
+                decompressionParams.pSrcRect = &rectDecompress;
+                decompressionParams.pDstOffset = &offsetDecompress;
+                ntc::ComputePassDesc decompressionPass;
+                ntc::Status ntcStatus = m_ntcContext->MakeDecompressionComputePass(decompressionParams, &decompressionPass);
+                if (ntcStatus != ntc::Status::Ok)
+                {
+                    log::warning("Failed to make a decompression pass for material '%s' mip %d, error code = %s: %s",
+                        material.name.c_str(), tileInfo.mip, ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
+                }
+                else
+                {
+                    m_graphicsDecompressionPass->ExecuteComputePass(commandList, decompressionPass);
+                    tileNonSrDecompressOk[tileIndex] = true;
+                }
+            }
         }
 
-        m_graphicsDecompressionPass->ExecuteComputePass(commandList, decompressionPass);
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        // Pass B: SR textures at mip1 (mip0 -> mip1 region)
+        if (tileHasSrOutputs)
+        {
+            const uint32_t actualMip = 1;
+            uint32_t actualX = 0;
+            uint32_t actualY = 0;
+            uint32_t actualW = 0;
+            uint32_t actualH = 0;
+            getMip1RectFromMip0Tile(tileInfo, actualX, actualY, actualW, actualH);
+            const uint32_t mipWidth = std::max<uint32_t>(1u, uint32_t(textureSetDesc.width) >> actualMip);
+            const uint32_t mipHeight = std::max<uint32_t>(1u, uint32_t(textureSetDesc.height) >> actualMip);
 
-        successfulTilesMask |= (1 << tileIndex);
+            AppendSrLogLine("SR feedback: decompressing mip1 region (" + std::to_string(actualX) + "," +
+                std::to_string(actualY) + ") " + std::to_string(actualW) + "x" + std::to_string(actualH) +
+                " for mip0 tile (" + std::to_string(tileInfo.xInTexels) + "," + std::to_string(tileInfo.yInTexels) +
+                ") material '" + material.name + "'");
+
+            ntc::Rect rectDecompress;
+            rectDecompress.left = actualX;
+            rectDecompress.top = actualY;
+            rectDecompress.width = std::min(actualW, mipWidth);
+            rectDecompress.height = std::min(actualH, mipHeight);
+
+            ntc::Point offsetDecompress;
+            offsetDecompress.x = 0;
+            offsetDecompress.y = 0;
+
+            std::array<ntc::OutputTextureDesc, g_maxTileStagingTextures> outputTextureDescs;
+            int outputCount = 0;
+            for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
+            {
+                if (!isSrTexture(tileIndex, textureIndex, tileInfo))
+                    continue;
+
+                const TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
+                ntc::OutputTextureDesc& outputDesc = outputTextureDescs[outputCount++];
+                outputDesc.firstChannel = transcodeTask.firstChannel;
+                outputDesc.numChannels = transcodeTask.numChannels;
+                outputDesc.descriptorIndex = colorTextureIndicesPerTile[tileIndex][textureIndex];
+                outputDesc.rgbColorSpace = transcodeTask.sRGB ? ntc::ColorSpace::sRGB : ntc::ColorSpace::Linear;
+                outputDesc.ditherScale = 1.f / 255.f;
+            }
+
+            if (outputCount > 0)
+            {
+                ntc::MakeDecompressionComputePassParameters decompressionParams;
+                decompressionParams.textureSetMetadata = textureSetMetadata;
+                decompressionParams.mipLevel = actualMip;
+                decompressionParams.firstOutputDescriptorIndex = 0;
+                decompressionParams.firstLatentMipInTexture = g_firstLatentMipInTexture;
+                decompressionParams.pOutputTextures = outputTextureDescs.data();
+                decompressionParams.numOutputTextures = outputCount;
+                decompressionParams.weightType = ntc::InferenceWeightType(material.weightType);
+                decompressionParams.pSrcRect = &rectDecompress;
+                decompressionParams.pDstOffset = &offsetDecompress;
+                ntc::ComputePassDesc decompressionPass;
+                ntc::Status ntcStatus = m_ntcContext->MakeDecompressionComputePass(decompressionParams, &decompressionPass);
+                if (ntcStatus != ntc::Status::Ok)
+                {
+                    log::warning("Failed to make a decompression pass for material '%s' mip %d, error code = %s: %s",
+                        material.name.c_str(), actualMip, ntc::StatusToString(ntcStatus), ntc::GetLastErrorMessage());
+                }
+                else
+                {
+                    m_graphicsDecompressionPass->ExecuteComputePass(commandList, decompressionPass);
+                    tileSrDecompressOk[tileIndex] = true;
+                }
+            }
+        }
+#endif
     }
 
     commandList->endMarker();
@@ -892,29 +956,22 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
 
     commandList->beginMarker("Transcode Tiles: BCn Compression");
 
+    auto isSrTextureForPhase = [&](size_t tileIndex, int textureIndex, const nvfeedback::FeedbackTextureTileInfo& tileInfo)
+    {
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        return anySrRequired && tileInfo.mip == 0 && !srTileTextureFlags[tileIndex].empty() &&
+            srTileTextureFlags[tileIndex][textureIndex];
+#else
+        (void)tileIndex; (void)textureIndex; (void)tileInfo;
+        return false;
+#endif
+    };
+
     // Transition textures for BCn compression
-    colorTextureIndex = 0;
-    blockTextureIndex = 0;
     for (size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex)
     {
-        if ((successfulTilesMask & (1 << tileIndex)) == 0)
+        if (!tileNonSrDecompressOk[tileIndex])
             continue;
-
-#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        // 跳过 SR tile 的 BCn 压缩（SR tile 在 Phase 4a 中单独处理）
-        if (srProcessedTile[tileIndex])
-        {
-            const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
-            int textureCount = int(transcodeTile.material->transcodeMapping.size());
-            for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
-            {
-                colorTextureIndex++;
-                if (compressThisTexture[tileIndex])
-                    blockTextureIndex++;
-            }
-            continue;
-        }
-#endif
             
         const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
         const nvfeedback::FeedbackTextureTileInfo tileInfo = transcodeTile.tileInfo;
@@ -922,10 +979,15 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
         int textureCount = int(material.transcodeMapping.size());
         for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
         {
-            nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[colorTextureIndices[colorTextureIndex++]];
-            if (compressThisTexture[tileIndex])
+            if (isSrTextureForPhase(tileIndex, textureIndex, tileInfo))
+                continue;
+
+            if (compressThisTextureFlags[tileIndex][textureIndex])
             {
-                nvrhi::TextureHandle blockTexture = m_texTranscodeTiles[blockTextureIndices[blockTextureIndex++]];
+                nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[
+                    colorTextureIndicesPerTile[tileIndex][textureIndex]];
+                nvrhi::TextureHandle blockTexture = m_texTranscodeTiles[
+                    blockTextureIndicesPerTile[tileIndex][textureIndex]];
                 commandList->setTextureState(colorTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
                 commandList->setTextureState(blockTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
             }
@@ -933,28 +995,10 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
     }
     commandList->commitBarriers();
 
-    colorTextureIndex = 0;
-    blockTextureIndex = 0;
     for (size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex)
     {
-        if ((successfulTilesMask & (1 << tileIndex)) == 0)
+        if (!tileNonSrDecompressOk[tileIndex])
             continue;
-
-#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        // 跳过 SR tile 的 BCn 压缩
-        if (srProcessedTile[tileIndex])
-        {
-            const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
-            int textureCount = int(transcodeTile.material->transcodeMapping.size());
-            for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
-            {
-                colorTextureIndex++;
-                if (compressThisTexture[tileIndex])
-                    blockTextureIndex++;
-            }
-            continue;
-        }
-#endif
             
         const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
         const nvfeedback::FeedbackTextureTileInfo tileInfo = transcodeTile.tileInfo;
@@ -971,11 +1015,16 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
         {
             const TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
 
-            nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[colorTextureIndices[colorTextureIndex++]];
+            if (isSrTextureForPhase(tileIndex, textureIndex, tileInfo))
+                continue;
 
-            if (compressThisTexture[tileIndex])
+            nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[
+                colorTextureIndicesPerTile[tileIndex][textureIndex]];
+
+            if (compressThisTextureFlags[tileIndex][textureIndex])
             {
-                nvrhi::TextureHandle blockTexture = m_texTranscodeTiles[blockTextureIndices[blockTextureIndex++]];
+                nvrhi::TextureHandle blockTexture = m_texTranscodeTiles[
+                    blockTextureIndicesPerTile[tileIndex][textureIndex]];
                 float const alphaThreshold = 1.f / 255.f;
 
                 ntc::MakeBlockCompressionComputePassParameters compressionParams;
@@ -1029,52 +1078,39 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
     // Phase 4a - 首先处理需要 SR 的 tile（这些 tile 解压的是 mip1，需要超分到 mip0）
     if (anySrRequired)
     {
-        uint32_t srColorTextureIndex = 0;
         for (size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex)
         {
-            if ((successfulTilesMask & (1 << tileIndex)) == 0)
-            {
-                // 跳过未成功解压的 tile，但仍需推进 color texture index
-                const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
-                srColorTextureIndex += uint32_t(transcodeTile.material->transcodeMapping.size());
+            if (!tileSrDecompressOk[tileIndex])
                 continue;
-            }
-
-            if (!srProcessedTile[tileIndex])
-            {
-                // 非 SR tile，推进索引但不处理
-                const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
-                srColorTextureIndex += uint32_t(transcodeTile.material->transcodeMapping.size());
-                continue;
-            }
 
             const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
             const nvfeedback::FeedbackTextureTileInfo& tileInfo = transcodeTile.tileInfo;
             const NtcMaterial& material = *transcodeTile.material;
             int textureCount = int(material.transcodeMapping.size());
 
+            if (tileInfo.mip != 0)
+                continue;
+
             for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
             {
                 const TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
-                nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[colorTextureIndices[srColorTextureIndex++]];
 
                 // 检查此纹理是否需要 SR
                 if (!srTileTextureFlags[tileIndex][textureIndex])
-                {
-                    // 此纹理不需要 SR，使用原逻辑拷贝（但注意解压的是 mip1 数据）
-                    // 对于非 SR eligible 但在 SR tile 批次中的纹理，我们需要特殊处理
-                    // 这种情况下应该直接用 mip1 数据（尺寸会有问题），所以这里跳过
-                    // 实际上，对于此类 tile，非 SR 纹理应该用原始 mip 解压
-                    // 由于当前简化实现整个 tile 使用相同的 mip 级别，这里暂时跳过
                     continue;
-                }
+
+                nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[
+                    colorTextureIndicesPerTile[tileIndex][textureIndex]];
 
                 // 执行 SR 处理
                 nvrhi::ITexture* pDestTexture = (material.*transcodeTask.pFeedbackTexture)->GetReservedTexture();
 
-                // 计算 mip1 和 mip0 的尺寸
-                const uint32_t mip1W = std::max(1u, tileInfo.widthInTexels >> 1);
-                const uint32_t mip1H = std::max(1u, tileInfo.heightInTexels >> 1);
+                // 计算 mip1 和 mip0 的尺寸（精确覆盖 mip0 tile）
+                uint32_t mip1X = 0;
+                uint32_t mip1Y = 0;
+                uint32_t mip1W = 0;
+                uint32_t mip1H = 0;
+                getMip1RectFromMip0Tile(tileInfo, mip1X, mip1Y, mip1W, mip1H);
                 const uint32_t mip0W = tileInfo.widthInTexels;
                 const uint32_t mip0H = tileInfo.heightInTexels;
 
@@ -1180,8 +1216,7 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
                 commandList->open();
 
                 // 检查是否需要 BCn 压缩
-                const bool needsBCn = enableBlockCompression && 
-                    transcodeTask.bcFormat != ntc::BlockCompressedFormat::None;
+                const bool needsBCn = compressThisTextureFlags[tileIndex][textureIndex];
 
                 if (needsBCn)
                 {
@@ -1361,28 +1396,10 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
 
     // Phase 4b - 处理非 SR 的 tile（使用原有逻辑拷贝）
     // Transition textures for copying
-    colorTextureIndex = 0;
-    blockTextureIndex = 0;
     for (size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex)
     {
-        if ((successfulTilesMask & (1 << tileIndex)) == 0)
+        if (!tileNonSrDecompressOk[tileIndex])
             continue;
-
-#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        // 跳过已经通过 SR 处理的 tile
-        if (srProcessedTile[tileIndex])
-        {
-            const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
-            int textureCount = int(transcodeTile.material->transcodeMapping.size());
-            for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
-            {
-                colorTextureIndex++;
-                if (compressThisTexture[tileIndex])
-                    blockTextureIndex++;
-            }
-            continue;
-        }
-#endif
             
         const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
         const nvfeedback::FeedbackTextureTileInfo tileInfo = transcodeTile.tileInfo;
@@ -1390,14 +1407,19 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
         int textureCount = int(material.transcodeMapping.size());
         for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
         {
+            if (isSrTextureForPhase(tileIndex, textureIndex, tileInfo))
+                continue;
+
             const TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
             nvrhi::ITexture* pDestTexture = (material.*transcodeTask.pFeedbackTexture)->GetReservedTexture();
             commandList->setTextureState(pDestTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::CopyDest);
             
-            nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[colorTextureIndices[colorTextureIndex++]];
-            if (compressThisTexture[tileIndex])
+            nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[
+                colorTextureIndicesPerTile[tileIndex][textureIndex]];
+            if (compressThisTextureFlags[tileIndex][textureIndex])
             {
-                nvrhi::TextureHandle blockTexture = m_texTranscodeTiles[blockTextureIndices[blockTextureIndex++]];
+                nvrhi::TextureHandle blockTexture = m_texTranscodeTiles[
+                    blockTextureIndicesPerTile[tileIndex][textureIndex]];
                 commandList->setTextureState(blockTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::CopySource);
             }
             else
@@ -1408,28 +1430,10 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
     }
     commandList->commitBarriers();
 
-    colorTextureIndex = 0;
-    blockTextureIndex = 0;
     for (size_t tileIndex = 0; tileIndex < tiles.size(); ++tileIndex)
     {
-        if ((successfulTilesMask & (1 << tileIndex)) == 0)
+        if (!tileNonSrDecompressOk[tileIndex])
             continue;
-
-#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        // 跳过已经通过 SR 处理的 tile
-        if (srProcessedTile[tileIndex])
-        {
-            const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
-            int textureCount = int(transcodeTile.material->transcodeMapping.size());
-            for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
-            {
-                colorTextureIndex++;
-                if (compressThisTexture[tileIndex])
-                    blockTextureIndex++;
-            }
-            continue;
-        }
-#endif
             
         const TranscodeTileInfo& transcodeTile = tiles[tileIndex];
         const nvfeedback::FeedbackTextureTileInfo tileInfo = transcodeTile.tileInfo;
@@ -1444,6 +1448,9 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
 
         for (int textureIndex = 0; textureIndex < textureCount; ++textureIndex)
         {
+            if (isSrTextureForPhase(tileIndex, textureIndex, tileInfo))
+                continue;
+
             const TextureTranscodeTask& transcodeTask = material.transcodeMapping[textureIndex];
             nvrhi::ITexture* pDestTexture = (material.*transcodeTask.pFeedbackTexture)->GetReservedTexture();
 
@@ -1456,11 +1463,13 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
             textureSliceDst.height = tileInfo.heightInTexels;
             textureSliceDst.depth = 1;
 
-            nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[colorTextureIndices[colorTextureIndex++]];
+            nvrhi::TextureHandle colorTexture = m_texTranscodeTiles[
+                colorTextureIndicesPerTile[tileIndex][textureIndex]];
 
-            if (compressThisTexture[tileIndex])
+            if (compressThisTextureFlags[tileIndex][textureIndex])
             {
-                nvrhi::TextureHandle blockTexture = m_texTranscodeTiles[blockTextureIndices[blockTextureIndex++]];
+                nvrhi::TextureHandle blockTexture = m_texTranscodeTiles[
+                    blockTextureIndicesPerTile[tileIndex][textureIndex]];
 
                 nvrhi::TextureSlice textureSliceSrc = {};
                 textureSliceSrc.x = 0;
@@ -1609,11 +1618,24 @@ bool NtcMaterialLoader::ProcessTileSR(nvrhi::ICommandList* commandList,
     nvrhi::ITexture* destTexture,
     bool enableBlockCompression)
 {
-    // 计算 mip1 对应的区域（mip0 的 1/2 尺寸）
-    const uint32_t mip1X = mip0TileInfo.xInTexels >> 1;
-    const uint32_t mip1Y = mip0TileInfo.yInTexels >> 1;
-    const uint32_t mip1W = std::max(1u, mip0TileInfo.widthInTexels >> 1);
-    const uint32_t mip1H = std::max(1u, mip0TileInfo.heightInTexels >> 1);
+    // 计算 mip1 对应的区域（精确覆盖 mip0 tile）
+    uint32_t mip1X = 0;
+    uint32_t mip1Y = 0;
+    uint32_t mip1W = 0;
+    uint32_t mip1H = 0;
+    {
+        const uint32_t mip0X = mip0TileInfo.xInTexels;
+        const uint32_t mip0Y = mip0TileInfo.yInTexels;
+        const uint32_t mip0W = mip0TileInfo.widthInTexels;
+        const uint32_t mip0H = mip0TileInfo.heightInTexels;
+
+        mip1X = mip0X >> 1;
+        mip1Y = mip0Y >> 1;
+        const uint32_t mip1XEnd = (mip0X + mip0W + 1) >> 1;
+        const uint32_t mip1YEnd = (mip0Y + mip0H + 1) >> 1;
+        mip1W = std::max(1u, mip1XEnd - mip1X);
+        mip1H = std::max(1u, mip1YEnd - mip1Y);
+    }
     const uint32_t mip0W = mip0TileInfo.widthInTexels;
     const uint32_t mip0H = mip0TileInfo.heightInTexels;
 

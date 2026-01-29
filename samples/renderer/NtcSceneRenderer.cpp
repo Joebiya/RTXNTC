@@ -83,6 +83,7 @@ struct
     const char* srEngine = nullptr;
     bool srTimings = true;
     bool srDump = true;
+    bool saveImages = false;
 #endif
 } g_options;
 
@@ -109,7 +110,8 @@ bool ProcessCommandLine(int argc, const char** argv)
         OPT_BOOLEAN(0, "sr", &g_options.srEnable, "Enable TensorRT SR in load mode (default on, use --no-sr)"),
         OPT_STRING(0, "srEngine", &g_options.srEngine, "Path to TensorRT SR engine (.engine). Overrides NTC_SR_ENGINE."),
         OPT_BOOLEAN(0, "srTimings", &g_options.srTimings, "Log TensorRT SR timings (default on, use --no-srTimings)"),
-        OPT_BOOLEAN(0, "srDump", &g_options.srDump, "Dump SR input/output PNGs to ./output (default on, use --no-srDump)"),
+        OPT_BOOLEAN(0, "srDump", &g_options.srDump, "Dump SR input/output PNGs to ./output (requires --saveImages)"),
+        OPT_BOOLEAN(0, "saveImages", &g_options.saveImages, "Enable saving images to ./output"),
     #endif
         OPT_INTEGER(0, "adapter", &g_options.adapterIndex, "Index of the graphics adapter to use (use ntc-cli.exe --dx12|vk --listAdapters to find out)"),
         OPT_STRING(0, "materialDir", &g_options.materialDir, "Subdirectory near the scene file where NTC materials are located"),
@@ -341,8 +343,9 @@ private:
         m_materialLoader = std::make_unique<NtcMaterialLoader>(GetDevice());
 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        const bool enableSrDump = g_options.saveImages && g_options.srDump;
         if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
-            m_commonPasses->m_BlackTexture, g_options.srEnable, g_options.srEngine, g_options.srTimings, g_options.srDump))
+            m_commonPasses->m_BlackTexture, g_options.srEnable, g_options.srEngine, g_options.srTimings, enableSrDump))
             return false;
 #else
         if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
@@ -594,8 +597,9 @@ public:
     bool Init()
     {
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        const bool enableSrDump = g_options.saveImages && g_options.srDump;
         if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
-            m_commonPasses->m_BlackTexture, g_options.srEnable, g_options.srEngine, g_options.srTimings, g_options.srDump))
+            m_commonPasses->m_BlackTexture, g_options.srEnable, g_options.srEngine, g_options.srTimings, enableSrDump))
 #else
         if (!m_materialLoader->Init(g_options.enableCoopVec, g_options.enableGpuDeflate, g_options.debug,
             m_commonPasses->m_BlackTexture))
