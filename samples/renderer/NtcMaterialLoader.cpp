@@ -1133,9 +1133,10 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
         material.*transcodeTask.pMaterialTexture = loadedTexture;
 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        // Apply SR to all decoded mip1 color textures that are stored as RGBA8.
-        // Note: 1-channel textures are stored as R8 and currently require a different readback/expand path.
-        if (srSizeEligible && transcodeTask.numChannels != 1)
+    // Apply SR only to color textures (sRGB) that are stored as RGBA8.
+    // This excludes linear textures like Normal/MetalRough/etc.
+    // Note: 1-channel textures are stored as R8 and currently require a different readback/expand path.
+    if (srSizeEligible && transcodeTask.sRGB && transcodeTask.numChannels != 1)
             srEligible[size_t(textureIndex)] = true;
 #endif
     }
