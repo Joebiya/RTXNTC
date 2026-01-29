@@ -84,6 +84,13 @@ public:
     WeightTypeHistogram const& GetWeightTypeHistogram() const { return m_weightTypeHistogram; }
 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    // 重置每帧 SR 处理计数器（应在每帧开始时调用）
+    void ResetSrFrameCounters()
+    {
+        m_srTilesProcessedThisFrame = 0;
+        m_srPixelsProcessedThisFrame = 0;
+    }
+
     struct SrGlobalTimings
     {
         uint64_t imageCount = 0;
@@ -128,6 +135,40 @@ private:
     std::vector<nvrhi::TextureHandle> m_texTranscodeTiles;
 
 #if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+    // SR staging textures for feedback mode (mip1 input and mip0 output)
+    // These are created on-demand for the max tile size
+    nvrhi::TextureHandle m_srFeedbackMip1Staging;  // mip1 区域 staging
+    nvrhi::TextureHandle m_srFeedbackMip0Staging;  // mip0 输出 staging
+    nvrhi::StagingTextureHandle m_srFeedbackMip1ReadbackStaging;  // CPU 读回 staging
+    uint32_t m_srFeedbackStagingMaxWidth = 0;
+    uint32_t m_srFeedbackStagingMaxHeight = 0;
+
+    // SR feedback 限流控制
+    // 每帧最多处理的 SR tile 数量（超过则延后处理）
+    static constexpr uint32_t kMaxSrTilesPerFrame = 4;
+    // 每帧 SR 处理的像素预算（超过则跳过后续 SR tile）
+    static constexpr uint64_t kMaxSrPixelsPerFrame = 2 * 1024 * 1024;  // 2M pixels
+    // 当前帧已处理的 SR tile 计数
+    uint32_t m_srTilesProcessedThisFrame = 0;
+    // 当前帧已处理的 SR 像素数
+    uint64_t m_srPixelsProcessedThisFrame = 0;
+
+    // 检查纹理是否满足 SR 条件（用于 feedback 模式）
+    bool IsTileSrEligible(const NtcMaterial& material, const TextureTranscodeTask& task,
+        uint32_t textureWidth, uint32_t textureHeight, uint32_t mips) const;
+    
+    // 确保 SR staging 资源已创建且尺寸足够
+    bool EnsureSrFeedbackStagingResources(uint32_t requiredWidth, uint32_t requiredHeight);
+
+    // 执行单个 tile 的 SR 处理（mip1 -> mip0）
+    bool ProcessTileSR(nvrhi::ICommandList* commandList,
+        const NtcMaterial& material,
+        const TextureTranscodeTask& transcodeTask,
+        const nvfeedback::FeedbackTextureTileInfo& mip0TileInfo,
+        nvrhi::ITexture* mip1ColorTexture,
+        nvrhi::ITexture* destTexture,
+        bool enableBlockCompression);
+
     // Optional super-resolution module used for load-mode texture transcoding.
     std::unique_ptr<ntc::SuperResolutionTRT> m_superResolution;
 #endif

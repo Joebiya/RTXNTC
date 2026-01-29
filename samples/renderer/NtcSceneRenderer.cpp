@@ -865,6 +865,11 @@ public:
         nvfeedback::FeedbackTextureCollection tilesThisFrame;
         std::unordered_map<NtcMaterial*, std::vector<nvfeedback::FeedbackTextureTileInfo>> materialsAndTiles;
 
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        // 重置 SR 帧计数器（每帧开始时重置）
+        m_materialLoader->ResetSrFrameCounters();
+#endif
+
         ProfilerRecord* profilerRecord = m_profiler.GetLastRecord();
             
         {
