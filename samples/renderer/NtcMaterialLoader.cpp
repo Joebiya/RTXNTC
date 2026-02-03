@@ -1223,8 +1223,8 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
                     // BCn 路径：先上传到 color texture，然后压缩到 block texture，最后拷贝到目标
                     
                     // 获取一个临时 color texture 用于 SR 输出
-                    // 使用 pool 中的 RGBA texture
-                    const uint32_t srColorTexIdx = m_texTileColorRGBAOffset;  // 借用第一个 RGBA texture
+                    // 重要修复：使用池末尾的纹理，避免与解压阶段使用的纹理冲突
+                    const uint32_t srColorTexIdx = m_texTileColorRGBAOffset + (g_maxTileStagingTextures * TRANSCODE_BATCH_SIZE - 1);
                     nvrhi::TextureHandle srColorTexture = m_texTranscodeTiles[srColorTexIdx];
 
                     // 创建临时 staging texture 来上传 SR 结果
@@ -1266,10 +1266,13 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
                             commandList->copyTexture(srColorTexture, uploadSlice, uploadStaging, uploadSlice);
 
                             // 获取 block texture
+                            // 重要修复：使用池末尾的纹理，避免与解压阶段使用的纹理冲突
                             bool const isSmallBlock =
                                 (transcodeTask.bcFormat == ntc::BlockCompressedFormat::BC1) ||
                                 (transcodeTask.bcFormat == ntc::BlockCompressedFormat::BC4);
-                            const uint32_t srBlockTexIdx = isSmallBlock ? m_texTileBlocksRGOffset : m_texTileBlocksRGBAOffset;
+                            const uint32_t srBlockTexIdx = isSmallBlock 
+                                ? (m_texTileBlocksRGOffset + g_maxTileStagingTextures * TRANSCODE_BATCH_SIZE - 1)
+                                : (m_texTileBlocksRGBAOffset + g_maxTileStagingTextures * TRANSCODE_BATCH_SIZE - 1);
                             nvrhi::TextureHandle srBlockTexture = m_texTranscodeTiles[srBlockTexIdx];
 
                             // 转换状态用于 BCn 压缩
@@ -1524,7 +1527,7 @@ bool NtcMaterialLoader::IsTileSrEligible(const NtcMaterial& material, const Text
 
     // 检查 mip1 尺寸是否在支持的范围内
     // SR 引擎通常针对特定分辨率范围优化
-    constexpr uint32_t kSrMinMip1Dim = 256;
+    constexpr uint32_t kSrMinMip1Dim = 128;
     constexpr uint32_t kSrMaxMip1Dim = 1024;
     const uint32_t mip1W = std::max(1u, textureWidth >> 1);
     const uint32_t mip1H = std::max(1u, textureHeight >> 1);
@@ -2760,15 +2763,27 @@ bool NtcMaterialLoader::LoadMaterialsForScene(donut::engine::Scene& scene, std::
             ntcMaterial->transmissionTexture = previouslyLoadedMaterial->transmissionTexture;
             ntcMaterial->opacityTexture = previouslyLoadedMaterial->opacityTexture;
             ntcMaterial->metalnessInRedChannel = previouslyLoadedMaterial->metalnessInRedChannel;
-            ntcMaterial->baseOrDiffuseTextureFeedback = previouslyLoadedMaterial->baseOrDiffuseTextureFeedback;
-            ntcMaterial->metalRoughOrSpecularTextureFeedback = previouslyLoadedMaterial->metalRoughOrSpecularTextureFeedback;
-            ntcMaterial->normalTextureFeedback = previouslyLoadedMaterial->normalTextureFeedback;
-            ntcMaterial->emissiveTextureFeedback = previouslyLoadedMaterial->emissiveTextureFeedback;
-            ntcMaterial->occlusionTextureFeedback = previouslyLoadedMaterial->occlusionTextureFeedback;
-            ntcMaterial->transmissionTextureFeedback = previouslyLoadedMaterial->transmissionTextureFeedback;
-            ntcMaterial->opacityTextureFeedback = previouslyLoadedMaterial->opacityTextureFeedback;
             ntcMaterial->textureSetMetadata = previouslyLoadedMaterial->textureSetMetadata;
             ntcMaterial->transcodeMapping = previouslyLoadedMaterial->transcodeMapping;
+
+            // 重要修复：Feedback 模式下，每个 material 需要独立的 FeedbackTexture
+            // 不能复用，否则会导致 m_materialsByFeedback 映射被覆盖，造成纹理贴错
+            if (enableInferenceOnFeedback && feedbackManager)
+            {
+                ntc::ITextureSetMetadata* textureSetMetadata = *ntcMaterial->textureSetMetadata;
+                PrepareFeedbackMaterial(feedbackManager, textureSetMetadata, *ntcMaterial, enableBlockCompression);
+            }
+            else
+            {
+                // 非 feedback 模式可以安全复用
+                ntcMaterial->baseOrDiffuseTextureFeedback = previouslyLoadedMaterial->baseOrDiffuseTextureFeedback;
+                ntcMaterial->metalRoughOrSpecularTextureFeedback = previouslyLoadedMaterial->metalRoughOrSpecularTextureFeedback;
+                ntcMaterial->normalTextureFeedback = previouslyLoadedMaterial->normalTextureFeedback;
+                ntcMaterial->emissiveTextureFeedback = previouslyLoadedMaterial->emissiveTextureFeedback;
+                ntcMaterial->occlusionTextureFeedback = previouslyLoadedMaterial->occlusionTextureFeedback;
+                ntcMaterial->transmissionTextureFeedback = previouslyLoadedMaterial->transmissionTextureFeedback;
+                ntcMaterial->opacityTextureFeedback = previouslyLoadedMaterial->opacityTextureFeedback;
+            }
 
             continue;
         }

@@ -869,16 +869,11 @@ public:
         nvfeedback::FeedbackTextureCollection tilesThisFrame;
         std::unordered_map<NtcMaterial*, std::vector<nvfeedback::FeedbackTextureTileInfo>> materialsAndTiles;
 
-#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
-        // 重置 SR 帧计数器（每帧开始时重置）
-        m_materialLoader->ResetSrFrameCounters();
-#endif
-
         ProfilerRecord* profilerRecord = m_profiler.GetLastRecord();
-            
+
         {
             // Phase 1: Begin frame, readback feedback
-            
+
             m_commandList->open();
 
             // Use 10% of the total number of managed tiles as the target number of extra standby tiles
@@ -1054,6 +1049,11 @@ public:
         nvrhi::FramebufferInfoEx const& fbinfo = framebuffer->getFramebufferInfo();
 
         SetupView(fbinfo);
+
+#if defined(NTC_ENABLE_TENSORRT_SR) && NTC_ENABLE_TENSORRT_SR
+        // 重要修复：在每帧开始时重置 SR 帧计数器，确保每帧都有完整的预算
+        m_materialLoader->ResetSrFrameCounters();
+#endif
 
         if (!m_renderTargets.color)
         {

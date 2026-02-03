@@ -145,7 +145,7 @@ private:
 
     // SR feedback 限流控制
     // 每帧最多处理的 SR tile 数量（超过则延后处理）
-    static constexpr uint32_t kMaxSrTilesPerFrame = 4;
+    static constexpr uint32_t kMaxSrTilesPerFrame = 1024;
     // 每帧 SR 处理的像素预算（超过则跳过后续 SR tile）
     static constexpr uint64_t kMaxSrPixelsPerFrame = 2 * 1024 * 1024;  // 2M pixels
     // 当前帧已处理的 SR tile 计数
