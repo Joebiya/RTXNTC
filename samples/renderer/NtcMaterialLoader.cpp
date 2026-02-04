@@ -1183,10 +1183,8 @@ bool NtcMaterialLoader::TranscodeTiles(const std::vector<TranscodeTileInfo>& til
                 // 更新统计
                 if (m_enableSrTimings)
                 {
-                    m_srGlobalTimings.imageCount += 1;
-                    m_srGlobalTimings.totalCopyInMs += srTimings.copyInMs;
-                    m_srGlobalTimings.totalInferMs += srTimings.inferMs;
-                    m_srGlobalTimings.totalCopyOutMs += srTimings.copyOutMs;
+                    m_srGlobalTimings.AddTiming(mip1W, mip1H, mip0W, mip0H,
+                        srTimings.copyInMs, srTimings.inferMs, srTimings.copyOutMs);
 
                     std::ostringstream oss;
                     oss << "SR feedback timings material='" << material.name << "' tex='" << transcodeTask.name << "' "
@@ -1707,10 +1705,8 @@ bool NtcMaterialLoader::ProcessTileSR(nvrhi::ICommandList* commandList,
     // 更新全局统计
     if (m_enableSrTimings)
     {
-        m_srGlobalTimings.imageCount += 1;
-        m_srGlobalTimings.totalCopyInMs += srTimings.copyInMs;
-        m_srGlobalTimings.totalInferMs += srTimings.inferMs;
-        m_srGlobalTimings.totalCopyOutMs += srTimings.copyOutMs;
+        m_srGlobalTimings.AddTiming(mip1W, mip1H, mip0W, mip0H,
+            srTimings.copyInMs, srTimings.inferMs, srTimings.copyOutMs);
 
         std::ostringstream oss;
         oss << "SR feedback timings material='" << material.name << "' tex='" << transcodeTask.name << "' "
@@ -2248,10 +2244,8 @@ bool NtcMaterialLoader::TranscodeMaterial(ntc::IContext* context, ntc::IStream* 
                         sumCopyOutMs += srTimings.copyOutMs;
                         ++timedCount;
 
-                        m_srGlobalTimings.imageCount += 1;
-                        m_srGlobalTimings.totalCopyInMs += srTimings.copyInMs;
-                        m_srGlobalTimings.totalInferMs += srTimings.inferMs;
-                        m_srGlobalTimings.totalCopyOutMs += srTimings.copyOutMs;
+                        m_srGlobalTimings.AddTiming(uint32_t(srcW), uint32_t(srcH), uint32_t(dstW), uint32_t(dstH),
+                            srTimings.copyInMs, srTimings.inferMs, srTimings.copyOutMs);
 
                         const char* texName = item.task && item.task->name ? item.task->name : "tex";
                         std::ostringstream oss;

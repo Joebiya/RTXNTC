@@ -48,6 +48,7 @@
 #include <sstream>
 #include <chrono>
 #include <algorithm>
+#include <vector>
 
 #include "NtcMaterialLoader.h"
 #include "NtcMaterial.h"
@@ -1329,6 +1330,34 @@ public:
                     ImGui::Text("SR images: %llu", (unsigned long long)sr.imageCount);
                     ImGui::Text("SR infer total: %.3f ms", sr.totalInferMs);
                     ImGui::Text("SR infer avg: %.3f ms", sr.GetAvgInferMs());
+
+                    // Per-resolution statistics
+                    if (!sr.perResolutionTimings.empty() && ImGui::TreeNode("Per-Resolution Timings"))
+                    {
+                        // Sort by resolution for consistent display
+                        std::vector<std::pair<NtcMaterialLoader::SrResolutionKey, NtcMaterialLoader::SrResolutionTimings>> sortedTimings(
+                            sr.perResolutionTimings.begin(), sr.perResolutionTimings.end());
+                        std::sort(sortedTimings.begin(), sortedTimings.end(),
+                            [](const auto& a, const auto& b) {
+                                // Sort by destination resolution (larger first), then by source resolution
+                                uint64_t aDst = uint64_t(a.first.dstWidth) * a.first.dstHeight;
+                                uint64_t bDst = uint64_t(b.first.dstWidth) * b.first.dstHeight;
+                                if (aDst != bDst) return aDst > bDst;
+                                uint64_t aSrc = uint64_t(a.first.srcWidth) * a.first.srcHeight;
+                                uint64_t bSrc = uint64_t(b.first.srcWidth) * b.first.srcHeight;
+                                return aSrc > bSrc;
+                            });
+
+                        for (const auto& [key, timings] : sortedTimings)
+                        {
+                            ImGui::Text("%ux%u -> %ux%u: n=%llu, avg=%.3fms, total=%.3fms",
+                                key.srcWidth, key.srcHeight, key.dstWidth, key.dstHeight,
+                                (unsigned long long)timings.imageCount,
+                                timings.GetAvgInferMs(),
+                                timings.totalInferMs);
+                        }
+                        ImGui::TreePop();
+                    }
                 }
 
                 if (m_reloadScenePending)

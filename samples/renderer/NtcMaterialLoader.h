@@ -16,6 +16,7 @@
 #include <nvrhi/nvrhi.h>
 #include <filesystem>
 #include <unordered_map>
+#include <functional>
 #include <ntc-utils/DeviceUtils.h>
 
 #include <memory>
@@ -91,7 +92,8 @@ public:
         m_srPixelsProcessedThisFrame = 0;
     }
 
-    struct SrGlobalTimings
+    // Per-resolution SR timing statistics
+    struct SrResolutionTimings
     {
         uint64_t imageCount = 0;
         double totalCopyInMs = 0.0;
@@ -99,6 +101,68 @@ public:
         double totalCopyOutMs = 0.0;
 
         double GetAvgInferMs() const { return imageCount ? (totalInferMs / double(imageCount)) : 0.0; }
+        double GetAvgCopyInMs() const { return imageCount ? (totalCopyInMs / double(imageCount)) : 0.0; }
+        double GetAvgCopyOutMs() const { return imageCount ? (totalCopyOutMs / double(imageCount)) : 0.0; }
+    };
+
+    // Key for resolution-based statistics: (srcWidth, srcHeight) -> (dstWidth, dstHeight)
+    struct SrResolutionKey
+    {
+        uint32_t srcWidth;
+        uint32_t srcHeight;
+        uint32_t dstWidth;
+        uint32_t dstHeight;
+
+        bool operator==(const SrResolutionKey& other) const
+        {
+            return srcWidth == other.srcWidth && srcHeight == other.srcHeight &&
+                   dstWidth == other.dstWidth && dstHeight == other.dstHeight;
+        }
+    };
+
+    struct SrResolutionKeyHash
+    {
+        std::size_t operator()(const SrResolutionKey& key) const
+        {
+            // Combine hash values using a common technique
+            std::size_t h1 = std::hash<uint32_t>{}(key.srcWidth);
+            std::size_t h2 = std::hash<uint32_t>{}(key.srcHeight);
+            std::size_t h3 = std::hash<uint32_t>{}(key.dstWidth);
+            std::size_t h4 = std::hash<uint32_t>{}(key.dstHeight);
+            return h1 ^ (h2 << 1) ^ (h3 << 2) ^ (h4 << 3);
+        }
+    };
+
+    struct SrGlobalTimings
+    {
+        uint64_t imageCount = 0;
+        double totalCopyInMs = 0.0;
+        double totalInferMs = 0.0;
+        double totalCopyOutMs = 0.0;
+
+        // Per-resolution statistics
+        std::unordered_map<SrResolutionKey, SrResolutionTimings, SrResolutionKeyHash> perResolutionTimings;
+
+        double GetAvgInferMs() const { return imageCount ? (totalInferMs / double(imageCount)) : 0.0; }
+
+        // Add timing for a specific resolution
+        void AddTiming(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH,
+                       double copyInMs, double inferMs, double copyOutMs)
+        {
+            // Update global totals
+            imageCount += 1;
+            totalCopyInMs += copyInMs;
+            totalInferMs += inferMs;
+            totalCopyOutMs += copyOutMs;
+
+            // Update per-resolution statistics
+            SrResolutionKey key{srcW, srcH, dstW, dstH};
+            auto& resTimings = perResolutionTimings[key];
+            resTimings.imageCount += 1;
+            resTimings.totalCopyInMs += copyInMs;
+            resTimings.totalInferMs += inferMs;
+            resTimings.totalCopyOutMs += copyOutMs;
+        }
     };
 
     SrGlobalTimings GetSrGlobalTimings() const { return m_srGlobalTimings; }
